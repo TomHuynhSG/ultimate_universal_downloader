@@ -17,6 +17,8 @@ Built-in extractors currently cover AllManga, AllPornComic, E-Hentai, EightMuses
 
 ### SexTB movie pages
 
+SexTB saves the MP4 directly in the **Video download directory** without creating a movie folder. To remove the task, choose **Keep downloaded files**. Delete the MP4 manually in Explorer if needed. The app protects shared download folders from automatic deletion.
+
 Paste a single `https://sextb.net/<movie-slug>` link. Enable **Allow Playwright fallback** and install Chromium with `playwright install chromium`. This plugin opens a temporary visible Chromium window for the site's public player. Leave it open during extraction. If the player asks for manual confirmation, use the window before the configured request timeout expires. No browser profile is saved.
 
 The plugin checks all listed public sources, skipping disabled and VIP buttons. It prefers **720p**, followed by **1080p**, then the highest available lower resolution. Once it finds 720p, it limits additional checks to 12 seconds each for SW and FL and 6 seconds each for other sources. If the player loads but yields no video, it checks the listed SW and FL sources once more in a fresh player. Install FFmpeg on PATH for streams with separate audio and video.
@@ -88,10 +90,14 @@ npm run build
 
 ## Configuration
 
-Settings are stored in the project-level `settings.json` and can be edited through the UI. New installations default to the signed-in user's real Desktop folder; on Windows this respects Desktop redirection and OneDrive when configured. The button beside the directory field creates the selected folder if necessary and opens that draft path in Explorer without requiring it to be saved first.
+In **Settings**, enter the **Image download directory** and **Video download directory**, then choose **Save**. Each **Open** button creates the folder if needed and opens it in Explorer, even before you save. If a task contains both images and videos, the entire task goes in the image directory with its usual album and chapter folders.
+
+The app stores these paths in the project-level `settings.json`. Existing installations start with the previous `download_dir` in both fields. Changing a path leaves existing files in place. New installations use separate subfolders on the signed-in user's Desktop, respecting Windows Desktop redirection.
 
 | Setting | Default | Purpose |
 | --- | ---: | --- |
+| `image_download_dir` | Desktop/Images | Image galleries, mixed tasks, converted GIFs and other non-video files |
+| `video_download_dir` | Desktop/Videos | Video-only tasks, including HLS downloads |
 | `max_concurrent_tasks` | 3 | Parent task pipelines allowed to extract or download at once |
 | `max_concurrent_items` | 5 | Fixed media-download workers created inside each task |
 | `max_global_items` | 15 | Hard ceiling for simultaneous media downloads across all tasks |
@@ -133,7 +139,7 @@ Create one module in `plugins/` containing a `BaseExtractor` subclass. `URLS` en
 | `referer` | No | Source page required by hotlink-protected CDNs |
 | `folder` | No | Logical chapter/album subfolder |
 | `filename` | No | Explicit output filename; the engine sanitizes it |
-| `type` | No | Use `hls` for an HLS manifest; normal files need no type |
+| `type` | No | Use `hls` for an HLS manifest or `video` for a video without a recognizable filename extension |
 | `height` | No | Require this exact video height from an HLS master playlist |
 | `long_filename` | No | Allow up to 220 characters for descriptive movie filenames |
 

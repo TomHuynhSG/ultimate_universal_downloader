@@ -17,7 +17,7 @@ from weakref import WeakValueDictionary
 from curl_cffi.requests import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import AliasChoices, BaseModel, Field, HttpUrl, field_validator
 from sqlalchemy import case
 from sqlalchemy.orm import Session
 
@@ -70,17 +70,34 @@ def _serialize_task(task):
     }
 
 
-def _safe_output_path(task):
+def _safe_output_path(task, *, deleting=False):
     settings = get_settings()
-    base = Path(settings["download_dir"]).expanduser().resolve(strict=False)
+    roots = [
+        Path(settings[key]).expanduser().resolve(strict=False)
+        for key in ("image_download_dir", "video_download_dir")
+    ]
     if task.output_path:
-        candidate = Path(task.output_path).expanduser().resolve(strict=False)
-        try:
-            candidate.relative_to(base)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="Stored output path is unsafe") from exc
-        return base, candidate
-    return base, task_output_path(str(base), task.title or "Unknown Album")
+        path = Path(task.output_path).expanduser().resolve(strict=False)
+        if not any(path.is_relative_to(root) for root in roots):
+            raise HTTPException(status_code=400, detail="Stored output path is unsafe")
+    else:
+        # Records predating output_path used a single album directory.
+        path = task_output_path(roots[0], task.title)
+
+    if deleting:
+        # A root can be nested inside the other root or a task directory.
+        # Only a dedicated album folder can be removed, never a shared folder.
+        title = sanitize_component(task.title, fallback="Unknown Album")
+        if (
+            any(root.is_relative_to(path) for root in roots)
+            or path.parent not in roots
+            or path.name.casefold() != title.casefold()
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete a shared folder. Choose Keep downloaded files and remove files manually.",
+            )
+    return path
 
 
 def _open_directory(path):
@@ -463,8 +480,8 @@ def open_task_folder(task_id: str, db: Session = Depends(get_db)):
     task = db.query(DownloadTask).filter(DownloadTask.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    _base, output_path = _safe_output_path(task)
-    if not output_path.exists():
+    output_path = _safe_output_path(task)
+    if not output_path.is_dir():
         raise HTTPException(status_code=404, detail="Output folder does not exist")
     _open_directory(output_path)
     return {"status": "ok"}
@@ -485,13 +502,7 @@ async def delete_task(
         # placeholder. Only older finished records need a title-based path.
         if not delete_files or (not row.output_path and row.status not in {"completed", "completed_with_errors"}):
             return None
-        base, path = _safe_output_path(row)
-        if path == base:
-            raise HTTPException(
-                status_code=409,
-                detail="This task used the shared download directory; automatic directory deletion is unsafe.",
-            )
-        return path
+        return _safe_output_path(row, deleting=True)
 
     deletion_path(task)
     # Release the SQLite connection while the worker closes files. Extraction
@@ -544,6 +555,7 @@ def delete_task_item(task_id: str, chapter_name: str, db: Session = Depends(get_
     if safe_chapter != chapter_name:
         raise HTTPException(status_code=400, detail="Invalid chapter path")
 
+    output_path = _safe_output_path(task, deleting=True)
     manager = DownloadManager.get_instance()
     manager.cancel_chapter(task_id, chapter_name)
     details = _parse_details(task.details)
@@ -554,7 +566,6 @@ def delete_task_item(task_id: str, chapter_name: str, db: Session = Depends(get_
     task.details = json.dumps(details)
     db.commit()
 
-    _base, output_path = _safe_output_path(task)
     if output_path.exists():
         if chapter_name == "Media":
             for child in output_path.iterdir():
@@ -579,7 +590,8 @@ def get_plugins():
 
 
 class SettingsUpdate(BaseModel):
-    download_dir: str = Field(min_length=1)
+    image_download_dir: str = Field(validation_alias=AliasChoices("image_download_dir", "download_dir"))
+    video_download_dir: str = Field(validation_alias=AliasChoices("video_download_dir", "download_dir"))
     dark_mode: bool
     use_playwright: bool
     max_concurrent_tasks: int = Field(default=3, ge=1, le=20)
@@ -589,6 +601,13 @@ class SettingsUpdate(BaseModel):
     max_extract_concurrency: int = Field(default=8, ge=1, le=50)
     request_timeout_seconds: int = Field(default=30, ge=5, le=300)
     ui_scale: float = Field(default=1.0, ge=0.5, le=1.5)
+
+    @field_validator("image_download_dir", "video_download_dir")
+    @classmethod
+    def validate_directory(cls, value):
+        if not value.strip():
+            raise ValueError("Enter a download directory")
+        return value.strip()
 
 
 class OpenDownloadDirectoryRequest(BaseModel):

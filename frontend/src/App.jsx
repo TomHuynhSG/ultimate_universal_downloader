@@ -27,6 +27,10 @@ import './index.css'
 const API_ROOT = '/api'
 const ACTIVE_STATUSES = new Set(['pending', 'extracting', 'downloading', 'paused'])
 const FINISHED_STATUSES = new Set(['completed', 'completed_with_errors', 'error', 'failed'])
+const DOWNLOAD_DIRECTORIES = [
+  ['image_download_dir', 'Image download directory'],
+  ['video_download_dir', 'Video download directory'],
+]
 const CONCURRENCY_PRESETS = [
   {
     id: 'modest',
@@ -280,7 +284,6 @@ function App() {
   const [connection, setConnection] = useState('Connecting')
   const [plugins, setPlugins] = useState([])
   const [showPlugins, setShowPlugins] = useState(false)
-  const [showSettings, setShowSettings] = useState(false)
   const [deleteTaskId, setDeleteTaskId] = useState(null)
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
@@ -297,8 +300,49 @@ function App() {
     const response = await apiFetch('/settings')
     const data = await response.json()
     setSettings(data)
-    setDraftSettings(data)
+    return data
   }, [])
+
+  const openSettings = async () => {
+    try {
+      setDraftSettings(await loadSettings())
+    } catch (error) {
+      window.alert(error.message)
+    }
+  }
+
+  const openDirectory = async (key) => {
+    const directory = draftSettings[key].trim()
+    try {
+      const response = await apiFetch('/settings/open-download-directory', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ directory }),
+      })
+      const data = await response.json()
+      setDraftSettings((current) => current?.[key]?.trim() === directory
+        ? { ...current, [key]: data.directory }
+        : current)
+    } catch (error) {
+      window.alert(error.message)
+    }
+  }
+
+  const saveSettings = async () => {
+    window.clearTimeout(scaleSaveTimer.current)
+    try {
+      const response = await apiFetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(draftSettings),
+      })
+      const data = await response.json()
+      setSettings(data.settings)
+      setDraftSettings(null)
+    } catch (error) {
+      window.alert(error.message)
+    }
+  }
 
   useEffect(() => {
     const timer = window.setTimeout(() => loadSettings().catch(console.error), 0)
@@ -394,7 +438,7 @@ function App() {
       setSettings((current) => {
         const delta = event.deltaY < 0 ? 0.1 : -0.1
         const next = { ...current, ui_scale: Math.max(0.5, Math.min(1.5, Number(((current.ui_scale || 1) + delta).toFixed(1)))) }
-        setDraftSettings(next)
+        setDraftSettings((draft) => draft && { ...draft, ui_scale: next.ui_scale })
         window.clearTimeout(scaleSaveTimer.current)
         scaleSaveTimer.current = window.setTimeout(() => {
           apiFetch('/settings', {
@@ -481,7 +525,7 @@ function App() {
           <div style={{ display: 'flex', gap: '10px' }}>
             <button className="btn glass-panel" onClick={() => window.alert(`Backend: ${connection}`)}><Server size={17} /> {connection}</button>
             <button className="btn glass-panel" onClick={async () => { const response = await apiFetch('/plugins'); setPlugins((await response.json()).plugins); setShowPlugins(true) }}><Layers size={17} /> Plugins</button>
-            <button className="btn glass-panel" onClick={() => { loadSettings().catch(console.error); setShowSettings(true) }}><Settings size={17} /></button>
+            <button className="btn glass-panel" aria-label="Settings" onClick={openSettings}><Settings size={17} /></button>
           </div>
         </header>
         <section className="glass-panel" style={{ padding: '1.5rem' }}>
@@ -542,35 +586,33 @@ function App() {
 
       {showPlugins && <Modal onClose={() => setShowPlugins(false)}><h2>Loaded plugins</h2>{plugins.map((plugin) => <div key={plugin.name} className="modal-row"><strong>{plugin.name}</strong><small>{plugin.urls.join(', ')}</small></div>)}</Modal>}
 
-      {showSettings && draftSettings && (
-        <Modal onClose={() => setShowSettings(false)} width="460px">
+      {draftSettings && (
+        <Modal onClose={() => setDraftSettings(null)} width="520px">
           <h2>Settings</h2>
-          <label>Download directory
-            <div className="directory-field">
-              <input className="input-field" value={draftSettings.download_dir || ''} onChange={(event) => setDraftSettings({ ...draftSettings, download_dir: event.target.value })} />
-              <button
-                className="btn directory-open"
-                type="button"
-                title="Open download directory"
-                disabled={!draftSettings.download_dir?.trim()}
-                onClick={async () => {
-                  try {
-                    const response = await apiFetch('/settings/open-download-directory', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ directory: draftSettings.download_dir }),
-                    })
-                    const data = await response.json()
-                    setDraftSettings((current) => ({ ...current, download_dir: data.directory }))
-                  } catch (error) {
-                    window.alert(error.message)
-                  }
-                }}
-              >
-                <FolderOpen size={16} /><span>Open</span>
-              </button>
+          {DOWNLOAD_DIRECTORIES.map(([key, label]) => (
+            <div key={key} className="directory-setting">
+              <label htmlFor={key}>{label}</label>
+              <div className="directory-field">
+                <input
+                  id={key}
+                  className="input-field"
+                  value={draftSettings[key] || ''}
+                  onChange={(event) => setDraftSettings({ ...draftSettings, [key]: event.target.value })}
+                />
+                <button
+                  className="btn directory-open"
+                  type="button"
+                  title={`Open ${label.toLowerCase()}`}
+                  aria-label={`Open ${label.toLowerCase()}`}
+                  disabled={!draftSettings[key]?.trim()}
+                  onClick={() => openDirectory(key)}
+                >
+                  <FolderOpen size={16} /><span>Open</span>
+                </button>
+              </div>
             </div>
-          </label>
+          ))}
+          <p className="directory-hint">Tasks with both images and videos stay together in the image directory.</p>
           <label className="check"><input type="checkbox" checked={draftSettings.use_playwright ?? true} onChange={(event) => setDraftSettings({ ...draftSettings, use_playwright: event.target.checked })} /> Allow Playwright fallback</label>
           <section className="preset-section" aria-labelledby="performance-preset-title">
             <div className="preset-heading">
@@ -608,7 +650,10 @@ function App() {
           ))}
           <label>UI scale: {draftSettings.ui_scale || 1}×<input type="range" min="0.5" max="1.5" step="0.1" value={draftSettings.ui_scale || 1} onChange={(event) => setDraftSettings({ ...draftSettings, ui_scale: Number(event.target.value) })} /></label>
           <small>Concurrency changes apply live. Lower limits let active work finish, then drain to the new limit.</small>
-          <div className="modal-actions"><button className="btn" onClick={() => setShowSettings(false)}>Cancel</button><button className="btn btn-primary" onClick={async () => { const response = await apiFetch('/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draftSettings) }); const data = await response.json(); setSettings(data.settings); setShowSettings(false) }}>Save</button></div>
+          <div className="modal-actions settings-actions">
+            <button className="btn" onClick={() => setDraftSettings(null)}>Cancel</button>
+            <button className="btn btn-primary" onClick={saveSettings} disabled={DOWNLOAD_DIRECTORIES.some(([key]) => !draftSettings[key]?.trim())}>Save</button>
+          </div>
         </Modal>
       )}
 

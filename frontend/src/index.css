@@ -50,9 +50,13 @@ form > label { display: flex; align-items: center; color: white; }
 .input-field { width: 100%; flex: 1; padding: 11px 14px; border: 1px solid var(--border-light); border-radius: 8px; outline: none; color: white; background: rgba(15, 23, 42, .7); }
 .input-field:focus { border-color: var(--accent-primary); box-shadow: 0 0 0 2px var(--accent-glow); }
 .input-field.compact { max-width: 130px; }
+.directory-setting { margin-bottom: 12px; }
+.directory-setting label { margin-bottom: 7px; }
 .directory-field { display: flex; gap: 8px; }
 .directory-field .input-field { min-width: 0; }
 .directory-open { flex: 0 0 auto; }
+.directory-hint { margin-bottom: 14px; }
+.settings-actions { position: sticky; bottom: -2rem; padding: 14px 0; margin-bottom: -1rem; border-top: 1px solid var(--border-light); background: var(--bg-dark); }
 .btn:disabled { opacity: .45; cursor: not-allowed; transform: none; }
 .check { display: flex !important; align-items: center; }
 .check input { width: auto; }

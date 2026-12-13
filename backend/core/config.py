@@ -37,8 +37,10 @@ def _desktop_directory():
     return candidates[0].resolve(strict=False)
 
 
+_DESKTOP = _desktop_directory()
 DEFAULT_SETTINGS = {
-    "download_dir": str(_desktop_directory()),
+    "image_download_dir": str(_DESKTOP / "Images"),
+    "video_download_dir": str(_DESKTOP / "Videos"),
     "dark_mode": True,
     "use_playwright": True,
     "max_concurrent_tasks": 3,
@@ -53,8 +55,9 @@ _settings_lock = threading.RLock()
 
 
 def _validated(settings):
+    settings = dict(settings or {})
     result = DEFAULT_SETTINGS.copy()
-    result.update(settings or {})
+    result.update(settings)
     result["max_concurrent_tasks"] = max(1, min(int(result["max_concurrent_tasks"] or 1), 20))
     result["max_concurrent_items"] = max(1, min(int(result["max_concurrent_items"] or 1), 50))
     result["max_global_items"] = max(1, min(int(result["max_global_items"] or 1), 200))
@@ -62,12 +65,11 @@ def _validated(settings):
     result["max_extract_concurrency"] = max(1, min(int(result["max_extract_concurrency"] or 1), 50))
     result["request_timeout_seconds"] = max(5, min(int(result["request_timeout_seconds"] or 30), 300))
     result["ui_scale"] = max(0.5, min(float(result["ui_scale"] or 1.0), 1.5))
-    download_dir = os.path.expandvars(
-        str(result["download_dir"] or DEFAULT_SETTINGS["download_dir"])
-    )
-    result["download_dir"] = str(
-        Path(download_dir).expanduser().resolve(strict=False)
-    )
+    # Existing installations used one folder for both media types.
+    legacy = result.pop("download_dir", None)
+    for key in ("image_download_dir", "video_download_dir"):
+        directory = settings.get(key) or legacy or DEFAULT_SETTINGS[key]
+        result[key] = str(Path(os.path.expandvars(directory)).expanduser().resolve(strict=False))
     return result
 
 

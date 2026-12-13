@@ -339,6 +339,7 @@ async def _movie_candidates(page, session, playlists, timeout, previous=None):
 
 class SexTBExtractor(BaseExtractor):
     URLS = ["sextb.net"]
+    flat_directory = True
 
     async def extract(self, session):
         slug = _movie_slug(self.url)

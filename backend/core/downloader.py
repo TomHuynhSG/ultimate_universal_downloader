@@ -38,17 +38,14 @@ from backend.plugins.utils import resize_runtime_extraction_limit
 
 RETRYABLE_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 MAX_AUTO_RETRIES = 2
-KNOWN_EXTENSIONS = {
+VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm"}
+KNOWN_EXTENSIONS = VIDEO_EXTENSIONS | {
     ".avif",
     ".gif",
     ".jpeg",
     ".jpg",
-    ".m4v",
-    ".mkv",
-    ".mp4",
     ".pdf",
     ".png",
-    ".webm",
     ".webp",
     ".zip",
 }
@@ -287,11 +284,20 @@ def _item_filename(index, item):
     elif Path(url_name).suffix.lower() in KNOWN_EXTENSIONS:
         filename = sanitize_filename(url_name, fallback=f"{index + 1:03d}.bin")
     else:
-        filename = f"{index + 1:03d}.jpg"
+        extension = "mp4" if media_type == "video" else "jpg"
+        filename = f"{index + 1:03d}.{extension}"
     is_hls = media_type == "hls" or url_path.lower().endswith(".m3u8")
     if is_hls and Path(filename).suffix.lower() != ".mp4":
         filename = f"{Path(filename).stem}.mp4"
     return filename
+
+
+def _is_video(item):
+    # A converted GIF is an image even if its source was an MP4.
+    return item.get("convert_to") != "gif" and (
+        item.get("type") in {"hls", "video"}
+        or Path(item["filename"]).suffix.lower() in VIDEO_EXTENSIONS
+    )
 
 
 def _assign_unique_filenames(items):
@@ -981,17 +987,18 @@ class DownloadManager:
                     },
                 }
                 for item in extracted_urls:
-                    folder = "" if isinstance(item, str) else item.get("folder", "")
-                    folder_name = folder or "Media"
+                    folder_name = item.get("folder") or "Media"
                     if self.is_chapter_cancelled(task_id, folder_name):
                         continue
                     progress_details.setdefault(
                         folder_name, {"total": 0, "done": 0, "failed": 0, "size_bytes": 0}
                     )["total"] += 1
 
+                # Keep mixed albums together, including their videos and chapters.
                 settings = get_settings()
+                video_only = all(_is_video(item) for item in extracted_urls)
                 output_path = task_output_path(
-                    settings["download_dir"],
+                    settings["video_download_dir" if video_only else "image_download_dir"],
                     extractor.title,
                     flat_directory=getattr(extractor, "flat_directory", False),
                 )

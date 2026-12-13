@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from backend.api.router import delete_task
+from backend.api.router import delete_task, delete_task_item, open_task_folder
 from backend.core.downloader import DownloadManager
 from backend.core.limits import ResizableLimiter
 from backend.database.models import Base, DownloadTask
@@ -37,7 +37,46 @@ class MovieDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.manager.task_events["movie"].set()
         self.enterContext(patch.object(DownloadManager, "get_instance", return_value=self.manager))
         self.enterContext(patch("backend.api.router.PROJECT_ROOT", self.root))
-        self.enterContext(patch("backend.api.router.get_settings", return_value={"download_dir": str(self.root)}))
+        self.settings = {
+            "image_download_dir": str(self.root / "images"),
+            "video_download_dir": str(self.root),
+        }
+        self.enterContext(patch("backend.api.router.get_settings", return_value=self.settings))
+
+    async def test_flat_video_and_nested_roots_are_protected_from_task_and_item_deletion(self):
+        self.settings["image_download_dir"] = str(self.root)
+        self.settings["video_download_dir"] = str(self.folder)
+        with patch("backend.api.router._open_directory") as opened:
+            open_task_folder("movie", self.db)
+            opened.assert_called_once_with(self.folder)
+        with self.assertRaises(HTTPException) as error:
+            await delete_task("movie", True, self.db)
+        self.assertEqual(error.exception.status_code, 409)
+        with self.assertRaises(HTTPException) as error:
+            delete_task_item("movie", "Media", self.db)
+        self.assertEqual(error.exception.status_code, 409)
+        await delete_task("movie", False, self.db)
+        self.assertEqual(self.existing.read_bytes(), b"existing")
+
+    async def test_album_containing_other_download_root_cannot_be_deleted(self):
+        self.settings["image_download_dir"] = str(self.folder / "pictures")
+        with self.assertRaises(HTTPException) as error:
+            await delete_task("movie", True, self.db)
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertTrue(self.existing.exists())
+
+    async def test_mixed_album_only_opens_and_deletes_its_image_folder(self):
+        images = self.root / "images" / "movie"
+        images.mkdir(parents=True)
+        self.db.get(DownloadTask, "movie").output_path = str(images)
+        self.db.commit()
+        with patch("backend.api.router._open_directory") as opened:
+            open_task_folder("movie", self.db)
+            opened.assert_called_once_with(images)
+        await delete_task("movie", True, self.db)
+        self.assertFalse(images.exists())
+        self.assertTrue(images.parent.exists())
+        self.assertTrue(self.existing.exists())
 
     def start_movie(self):
         item = {

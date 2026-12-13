@@ -9,11 +9,12 @@ from unittest.mock import patch
 
 from backend.api.router import (
     OpenDownloadDirectoryRequest,
+    SettingsUpdate,
     _ImageCache,
     _remove_tree_with_retries,
     open_download_directory,
 )
-from backend.core.config import DEFAULT_SETTINGS
+from backend.core.config import DEFAULT_SETTINGS, get_settings, save_settings
 from backend.core.downloader import (
     DownloadManager,
     _assign_unique_filenames,
@@ -34,6 +35,7 @@ from backend.plugins.manager import PluginManager
 from backend.plugins.utils import bounded_map, resize_runtime_extraction_limit
 from plugins.hitomi import HitomiExtractor
 from plugins.luscious import LusciousExtractor
+from plugins.sextb import SexTBExtractor
 from plugins.twitter import TwitterExtractor
 
 
@@ -160,8 +162,34 @@ class TwitterSession:
 
 
 class PathTests(unittest.TestCase):
-    def test_default_download_directory_is_absolute(self):
-        self.assertTrue(Path(DEFAULT_SETTINGS["download_dir"]).is_absolute())
+    def test_default_download_directories_are_absolute_and_separate(self):
+        self.assertTrue(Path(DEFAULT_SETTINGS["image_download_dir"]).is_absolute())
+        self.assertTrue(Path(DEFAULT_SETTINGS["video_download_dir"]).is_absolute())
+        self.assertNotEqual(DEFAULT_SETTINGS["image_download_dir"], DEFAULT_SETTINGS["video_download_dir"])
+
+    def test_legacy_directory_migrates_and_settings_round_trip_independently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            settings_file = root / "settings.json"
+            settings_file.write_text(json.dumps({"download_dir": str(root)}), encoding="utf-8")
+            with patch("backend.core.config.SETTINGS_FILE", settings_file):
+                settings = get_settings()
+                self.assertEqual(settings["image_download_dir"], str(root))
+                self.assertEqual(settings["video_download_dir"], str(root))
+                settings["video_download_dir"] = str(root / "temp" / ".." / "movies")
+                save_settings(SettingsUpdate(**settings).model_dump())
+                saved = get_settings()
+                self.assertEqual(saved["image_download_dir"], str(root))
+                self.assertEqual(saved["video_download_dir"], str(root / "movies"))
+                self.assertNotIn("download_dir", saved)
+
+    def test_settings_accept_legacy_requests_and_reject_blank_directories(self):
+        settings = SettingsUpdate(download_dir="shared", dark_mode=True, use_playwright=True)
+        self.assertEqual(settings.image_download_dir, "shared")
+        self.assertEqual(settings.video_download_dir, "shared")
+        for key in ("image_download_dir", "video_download_dir"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                SettingsUpdate(**{**DEFAULT_SETTINGS, key: "  "})
 
     def test_sanitize_rejects_dot_components(self):
         self.assertEqual(sanitize_component("..", fallback="safe"), "safe")
@@ -1372,7 +1400,7 @@ class AutoRetryTests(unittest.IsolatedAsyncioTestCase):
 
         @asynccontextmanager
         async def fake_session(**_kwargs):
-            yield object()
+            yield FakeSession()
 
         class QuietLogger(DummyLogger):
             def __init__(self, _task_id):
@@ -1394,7 +1422,11 @@ class AutoRetryTests(unittest.IsolatedAsyncioTestCase):
             patch("backend.core.downloader._update_task", side_effect=fake_update),
             patch(
                 "backend.core.downloader.get_settings",
-                return_value={**DEFAULT_SETTINGS, "download_dir": str(self.root)},
+                return_value={
+                    **DEFAULT_SETTINGS,
+                    "image_download_dir": str(self.root / "images"),
+                    "video_download_dir": str(self.root / "videos"),
+                },
             ),
             patch("backend.core.downloader.AsyncSession", fake_session),
             patch("backend.core.downloader.TaskLogger", QuietLogger),
@@ -1414,6 +1446,67 @@ class AutoRetryTests(unittest.IsolatedAsyncioTestCase):
 
     def details(self):
         return json.loads(self.row["details"])
+
+    async def test_mixed_album_stays_in_image_directory_even_when_video_is_first(self):
+        del self.manager._download_item  # Use the real writer with an offline session.
+        items = [
+            {"url": "https://cdn.example/clip.WEBM?download=1", "folder": "Chapter 1"},
+            "https://cdn.example/photo.jpg",
+        ]
+        with patch.object(AutoRetryExtractor, "extract", return_value=items):
+            await self.run_to_completion()
+
+        images = self.root / "images" / AutoRetryExtractor.title
+        self.assertEqual(self.row["status"], "completed")
+        self.assertEqual(self.row["output_path"], str(images))
+        self.assertTrue((images / "photo.jpg").is_file())
+        self.assertTrue((images / "Chapter 1" / "clip.WEBM").is_file())
+        self.assertFalse((self.root / "videos").exists())
+
+    async def test_converted_gif_uses_image_directory(self):
+        del self.manager._download_item
+        items = [{"url": "https://cdn.example/animation.mp4", "filename": "animation.gif", "convert_to": "gif"}]
+        with patch.object(AutoRetryExtractor, "extract", return_value=items), patch.object(
+            MediaProcessor, "convert_to_gif", side_effect=shutil.copyfile
+        ):
+            await self.run_to_completion()
+        self.assertTrue((self.root / "images" / AutoRetryExtractor.title / "animation.gif").is_file())
+
+    async def test_video_only_album_uses_video_directory_and_keeps_title(self):
+        del self.manager._download_item
+        items = [
+            "https://cdn.example/clip.WEBM?download=1",
+            {"url": "https://cdn.example/stream", "type": "video"},
+            {"url": "https://cdn.example/source", "filename": "movie.mp4"},
+        ]
+        with patch.object(AutoRetryExtractor, "extract", return_value=items):
+            await self.run_to_completion()
+        videos = self.root / "videos" / AutoRetryExtractor.title
+        self.assertEqual(self.row["status"], "completed")
+        self.assertEqual(self.row["output_path"], str(videos))
+        self.assertCountEqual([path.name for path in videos.iterdir()], ["clip.WEBM", "002.mp4", "movie.mp4"])
+        self.assertFalse((self.root / "images").exists())
+
+    async def test_sextb_hls_writes_directly_to_video_directory(self):
+        del self.manager._download_item
+        extractor = SexTBExtractor("https://sextb.net/test")
+        extractor.title = "SexTB - TEST"
+        self.manager.plugin_manager.get_extractor = lambda *args, **kwargs: extractor
+        items = [{"url": "https://cdn.example/master.m3u8", "type": "hls", "filename": "TEST.mp4"}]
+
+        def write_video(url, path, *args, **kwargs):
+            Path(path).write_bytes(b"video")
+
+        with patch.object(extractor, "extract", return_value=items), patch.object(
+            MediaProcessor, "download_video", side_effect=write_video
+        ):
+            await self.run_to_completion()
+
+        videos = self.root / "videos"
+        self.assertEqual(self.row["status"], "completed")
+        self.assertEqual(self.row["output_path"], str(videos))
+        self.assertEqual(list(videos.iterdir()), [videos / "TEST.mp4"])
+        self.assertFalse((self.root / "images").exists())
 
     async def test_delete_during_source_lookup_waits_for_browser_cleanup(self):
         started = asyncio.Event()
