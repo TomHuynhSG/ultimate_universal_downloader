@@ -145,6 +145,7 @@ const TaskCard = memo(function TaskCard({
     [chapters],
   )
   const visibleChapters = chapters.slice(0, 60)
+  const singleMedia = chapters.length === 1 && chapters[0][0] === 'Media' && totals.total === 1
   const unavailable = task.status === 'failed' && meta.phase === 'unavailable'
 
   let borderColor = 'rgba(255,255,255,0.05)'
@@ -199,7 +200,11 @@ const TaskCard = memo(function TaskCard({
                     <span style={{ flexShrink: 0 }}>
                       {stats.done || 0} / {stats.total || 0}
                       {stats.failed ? ` (${stats.failed} failed)` : ''}
-                      <button className="icon-button danger" onClick={() => onDeleteChapter(task.id, chapter)} title="Cancel and delete subtask">
+                      <button
+                        className="icon-button danger"
+                        onClick={() => singleMedia ? onDelete(task.id) : onDeleteChapter(task.id, chapter)}
+                        title={singleMedia ? 'Remove task' : 'Cancel and delete subtask'}
+                      >
                         <XCircle size={14} />
                       </button>
                     </span>
@@ -277,6 +282,8 @@ function App() {
   const [showPlugins, setShowPlugins] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [deleteTaskId, setDeleteTaskId] = useState(null)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
   const [logsModal, setLogsModal] = useState(null)
   const [settings, setSettings] = useState({ ui_scale: 1 })
   const [draftSettings, setDraftSettings] = useState(null)
@@ -314,7 +321,7 @@ function App() {
           signal: controller.signal,
         })
         const data = mergeDownloads(previous, await response.json())
-        if (stopped) return
+        if (stopped || previous !== downloadsRef.current) return
         if (data !== previous) {
           downloadsRef.current = data
           setDownloads(data)
@@ -427,7 +434,28 @@ function App() {
     }
   }, [])
 
-  const deleteTask = useCallback((id) => setDeleteTaskId(id), [])
+  const deleteTask = useCallback((id) => {
+    setDeleteError('')
+    setDeleteTaskId(id)
+  }, [])
+
+  const confirmDelete = async (deleteFiles) => {
+    if (deleting) return
+    setDeleting(true)
+    setDeleteError('')
+    try {
+      await apiFetch(`/downloads/${deleteTaskId}?delete_files=${deleteFiles}`, { method: 'DELETE' })
+      const remaining = downloadsRef.current.filter((task) => task.id !== deleteTaskId)
+      downloadsRef.current = remaining
+      setDownloads(remaining)
+      setDeleteTaskId(null)
+      showToast(deleteFiles ? 'Task and files removed' : 'Task removed. Downloaded files kept.')
+    } catch (error) {
+      setDeleteError(error.message)
+    } finally {
+      setDeleting(false)
+    }
+  }
   const taskNumbers = useMemo(() => new Map(downloads.map((task, index) => [task.id, downloads.length - index])), [downloads])
   const filteredDownloads = useMemo(() => {
     const terms = searchText.toLowerCase().split(/\s+/).filter(Boolean)
@@ -585,12 +613,15 @@ function App() {
       )}
 
       {deleteTaskId && (
-        <Modal onClose={() => setDeleteTaskId(null)} width="420px">
+        <Modal onClose={() => !deleting && setDeleteTaskId(null)} width="420px">
           <h2>Delete task</h2>
-          <p style={{ color: 'var(--text-muted)' }}>Choose whether downloaded files should also be removed.</p>
+          <p role="status" style={{ color: 'var(--text-muted)' }}>
+            {deleting ? 'Stopping the task and closing files…' : 'Choose whether downloaded files should also be removed.'}
+          </p>
+          {deleteError && <p role="alert" className="danger">{deleteError}</p>}
           <div className="modal-actions vertical">
-            <button className="btn" onClick={async () => { await apiFetch(`/downloads/${deleteTaskId}?delete_files=false`, { method: 'DELETE' }); setDeleteTaskId(null) }}>Keep downloaded files</button>
-            <button className="btn danger" onClick={async () => { try { await apiFetch(`/downloads/${deleteTaskId}?delete_files=true`, { method: 'DELETE' }); setDeleteTaskId(null) } catch (error) { window.alert(error.message) } }}>Delete task and files</button>
+            <button className="btn" disabled={deleting} onClick={() => confirmDelete(false)}>Keep downloaded files</button>
+            <button className="btn danger" disabled={deleting} onClick={() => confirmDelete(true)}>Delete task and files</button>
           </div>
         </Modal>
       )}

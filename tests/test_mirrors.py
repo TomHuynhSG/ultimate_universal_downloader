@@ -4,7 +4,7 @@ import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from backend.core.downloader import DownloadManager, MirrorWatch, SlowMirror
 from backend.core.limits import ResizableLimiter
@@ -142,7 +142,13 @@ class MirrorRecoveryTests(unittest.IsolatedAsyncioTestCase):
             patch("backend.core.media.yt_dlp.YoutubeDL") as ytdlp,
             patch("backend.core.downloader.time", clock),
         ):
-            ytdlp.return_value.__enter__.return_value.download.side_effect = download
+            # Each mirror uses a separate downloader with its own request guard.
+            def make_downloader(options):
+                instance = MagicMock()
+                instance.__enter__.return_value.download.side_effect = download
+                return instance
+
+            ytdlp.side_effect = make_downloader
             self.assertEqual(await self.download(progress=progress), ("success", 6))
         self.assertEqual(len(paths), 2)
         self.assertNotEqual(paths[0].parent, paths[1].parent)

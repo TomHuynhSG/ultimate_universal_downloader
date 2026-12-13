@@ -69,7 +69,8 @@ class MediaProcessor:
 
     @staticmethod
     def download_video(
-        url, output_path, headers=None, fragment_concurrency=1, *, height=None, progress_hook=None
+        url, output_path, headers=None, fragment_concurrency=1, *, height=None,
+        progress_hook=None, check_cancelled=None,
     ):
         # An HLS replay arrives as thousands of small fragments fetched one
         # round-trip at a time, so the transfer is latency-bound rather than
@@ -93,13 +94,20 @@ class MediaProcessor:
             options["format"] = f"bestvideo[height={height}]+bestaudio/best[height={height}]"
             options["skip_unavailable_fragments"] = False
             options.update(socket_timeout=12, retries=2, fragment_retries=2)
-        if progress_hook is not None:
+        if check_cancelled is not None:
+            def on_progress(event):
+                check_cancelled()
+                if progress_hook is not None:
+                    progress_hook(event)
+
+            options["progress_hooks"] = [on_progress]
+            options["socket_timeout"] = 12
+        elif progress_hook is not None:
             options["progress_hooks"] = [progress_hook]
         if headers:
             options["http_headers"] = headers
         if height is None:
-            with yt_dlp.YoutubeDL(options) as downloader:
-                downloader.download([url])
+            _download_hls(options, url, check_cancelled)
             return
 
         # yt-dlp also creates .ytdl and per-fragment files next to the output.
@@ -107,16 +115,35 @@ class MediaProcessor:
         with tempfile.TemporaryDirectory(prefix=".uud-", dir=Path(output_path).parent) as work:
             staged = Path(work) / "video.mp4"
             options["outtmpl"] = str(staged)
-            code = _download_staged(options, url)
+            code = _download_hls(options, url, check_cancelled)
             if code or not staged.is_file() or staged.stat().st_size == 0:
                 raise RuntimeError("HLS download did not produce a complete video")
             os.replace(staged, output_path)
 
 
-def _download_staged(options, url):
+def _download_until_cancelled(downloader, url, check_cancelled):
+    # A stalled fragment can be retried without a single progress callback.
+    # Guard requests only on the instance owned by this transfer.
+    urlopen = downloader.urlopen
+
+    def open_if_active(*args, **kwargs):
+        check_cancelled()
+        return urlopen(*args, **kwargs)
+
+    check_cancelled()
+    downloader.urlopen = open_if_active
+    try:
+        return downloader.download([url])
+    finally:
+        del downloader.urlopen
+
+
+def _download_hls(options, url, check_cancelled):
     downloader = None
     try:
         with yt_dlp.YoutubeDL(options) as downloader:
+            if check_cancelled is not None:
+                return _download_until_cancelled(downloader, url, check_cancelled)
             return downloader.download([url])
     except Exception as exc:
         if os.name != "nt":

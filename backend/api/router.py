@@ -479,14 +479,25 @@ async def delete_task(
     task = db.query(DownloadTask).filter(DownloadTask.id == task_id).first()
     if not task:
         return {"status": "ok"}
-    manager = DownloadManager.get_instance()
-    base, output_path = _safe_output_path(task)
-    if delete_files and output_path == base:
-        raise HTTPException(
-            status_code=409,
-            detail="This task used the shared download directory; automatic directory deletion is unsafe.",
-        )
 
+    def deletion_path(row):
+        # A pending movie can still have the shared "Fetching metadata..."
+        # placeholder. Only older finished records need a title-based path.
+        if not delete_files or (not row.output_path and row.status not in {"completed", "completed_with_errors"}):
+            return None
+        base, path = _safe_output_path(row)
+        if path == base:
+            raise HTTPException(
+                status_code=409,
+                detail="This task used the shared download directory; automatic directory deletion is unsafe.",
+            )
+        return path
+
+    deletion_path(task)
+    # Release the SQLite connection while the worker closes files. Extraction
+    # may publish the actual output directory during that interval.
+    db.rollback()
+    manager = DownloadManager.get_instance()
     stopped = await manager.cancel_task_and_wait(task_id, timeout=30)
     if not stopped:
         raise HTTPException(
@@ -497,10 +508,17 @@ async def delete_task(
             ),
         )
 
-    if delete_files and output_path.exists():
+    task = db.query(DownloadTask).filter(DownloadTask.id == task_id).first()
+    if not task:
+        return {"status": "ok"}
+    output_path = deletion_path(task)
+    if output_path is not None and output_path.exists():
         try:
             await asyncio.to_thread(_remove_tree_with_retries, output_path)
         except OSError as exc:
+            if task.status in ACTIVE_STATUSES:
+                task.status = "error"
+                db.commit()
             raise HTTPException(
                 status_code=409,
                 detail=f"The task stopped, but its files could not be removed: {exc}",
@@ -513,6 +531,7 @@ async def delete_task(
         pass
     db.delete(task)
     db.commit()
+    manager.forget_task(task_id)
     return {"status": "ok"}
 
 

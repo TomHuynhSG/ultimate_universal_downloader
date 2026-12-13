@@ -10,7 +10,7 @@ import stat
 import threading
 import time
 import urllib.parse
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 import aiofiles
@@ -463,6 +463,7 @@ class DownloadManager:
         self.item_limit = 1
         self.task_events = {}
         self.cancelled_tasks = set()
+        self._cancel_scopes = {}
         self.global_item_semaphore = None
         self.task_semaphore = None
         self.host_semaphores = {}
@@ -677,6 +678,29 @@ class DownloadManager:
     def _cancel_task(self, task_id):
         self.cancelled_tasks.add(task_id)
         self.task_events.setdefault(task_id, asyncio.Event()).set()
+        for scope in self._cancel_scopes.get(task_id, ()):
+            if not scope.expired():
+                scope.reschedule(0)
+
+    @asynccontextmanager
+    async def _interruptible(self, task_id):
+        """Interrupt only async waits. Never abandon a thread that owns a file."""
+        if self.is_task_cancelled(task_id):
+            raise TransferInterrupted("Task cancelled")
+        scopes = self._cancel_scopes.setdefault(task_id, set())
+        scope = asyncio.timeout(None)
+        scopes.add(scope)
+        try:
+            async with scope:
+                yield
+        except TimeoutError:
+            if not scope.expired():
+                raise
+            raise TransferInterrupted("Task cancelled") from None
+        finally:
+            scopes.discard(scope)
+            if not scopes:
+                self._cancel_scopes.pop(task_id, None)
 
     async def cancel_task_and_wait(self, task_id, timeout=30):
         running_loop = asyncio.get_running_loop()
@@ -743,14 +767,16 @@ class DownloadManager:
             event.set()
 
     @asynccontextmanager
-    async def download_slot(self, url):
+    async def download_slot(self, url, task_id):
         hostname = (urllib.parse.urlparse(url).hostname or "unknown").lower()
         host_semaphore = self.host_semaphores.get(hostname)
         if host_semaphore is None:
             host_semaphore = self.host_semaphores[hostname] = ResizableLimiter(self.host_limit)
-        async with host_semaphore:
-            async with self.global_item_semaphore:
-                yield
+        async with AsyncExitStack() as stack:
+            async with self._interruptible(task_id):
+                await stack.enter_async_context(host_semaphore)
+                await stack.enter_async_context(self.global_item_semaphore)
+            yield
 
     async def _dispatcher(self):
         print("Download dispatcher started.")
@@ -802,7 +828,10 @@ class DownloadManager:
                 if task_id != self.priority_task_id:
                     # Like a queued task, hold back while another one is
                     # prioritized.
-                    await self._priority_idle.wait()
+                    async with self._interruptible(task_id):
+                        await self._priority_idle.wait()
+        except TransferInterrupted:
+            return
         finally:
             if holds_slot:
                 await self.task_semaphore.release()
@@ -889,7 +918,11 @@ class DownloadManager:
             timeout = get_settings()["request_timeout_seconds"]
             async with AsyncSession(impersonate="chrome", timeout=timeout) as session:
                 try:
-                    extracted_urls = await extractor.extract(session)
+                    async with self._interruptible(task_id):
+                        extracted_urls = await extractor.extract(session)
+                except TransferInterrupted:
+                    logger.log("Task cancelled during extraction.")
+                    return
                 except SourceUnavailable as exc:
                     logger.log(f"Source unavailable: {exc}")
                     if exc.detail:
@@ -922,7 +955,7 @@ class DownloadManager:
                 )
 
                 snapshot = await asyncio.to_thread(_task_snapshot, task_id)
-                if not snapshot or snapshot["status"] in {"deleted", "cancelled"}:
+                if self.is_task_cancelled(task_id) or not snapshot or snapshot["status"] in {"deleted", "cancelled"}:
                     logger.log("Task was deleted during extraction. Aborting before download.")
                     return
                 if not isinstance(extracted_urls, list):
@@ -1308,13 +1341,17 @@ class DownloadManager:
                 return "cancelled", 0
             try:
                 if is_hls:
-                    options = {}
+                    def check_cancelled():
+                        if self.is_task_cancelled(task_id) or self.is_chapter_cancelled(task_id, folder_name):
+                            raise TransferInterrupted("Movie download cancelled")
+
+                    options = {"check_cancelled": check_cancelled}
                     if isinstance(item, dict) and item.get("height"):
                         options["height"] = item["height"]
                     if on_progress is not None or has_backup:
                         watch = MirrorWatch() if has_backup else None
                         options["progress_hook"] = _hls_progress_hook(on_progress, watch)
-                    async with self.download_slot(image_url):
+                    async with self.download_slot(image_url, task_id):
                         await asyncio.to_thread(
                             MediaProcessor.download_video,
                             image_url,
@@ -1337,15 +1374,17 @@ class DownloadManager:
                 if resume_from:
                     request_headers["Range"] = f"bytes={resume_from}-"
 
-                async with self.download_slot(image_url):
-                    async with open_stream(
-                        session,
-                        "GET",
-                        image_url,
-                        headers=request_headers,
-                        timeout=timeout,
-                        allow_redirects=True,
-                    ) as response:
+                async with self.download_slot(image_url, task_id):
+                    async with AsyncExitStack() as streams:
+                        async with self._interruptible(task_id):
+                            response = await streams.enter_async_context(open_stream(
+                                session,
+                                "GET",
+                                image_url,
+                                headers=request_headers,
+                                timeout=timeout,
+                                allow_redirects=True,
+                            ))
                         if response.status_code == 416 and resume_from:
                             await asyncio.to_thread(part_path.unlink, missing_ok=True)
                             raise RuntimeError(
@@ -1496,14 +1535,12 @@ class DownloadManager:
                 return "success", written
             except TransferInterrupted as exc:
                 # Drop the connection so a paused task stops using bandwidth,
-                # then pick the partial file up again with a range request. A
-                # cancellation is handled by the check at the top of the loop.
-                if not (
-                    self.is_task_cancelled(task_id)
-                    or self.is_chapter_cancelled(task_id, folder_name)
-                ):
-                    logger.log(f"PAUSED: {filename} {exc}")
-                    await self.wait_until_runnable(task_id)
+                # then pick the partial file up again with a range request.
+                if self.is_task_cancelled(task_id) or self.is_chapter_cancelled(task_id, folder_name):
+                    await asyncio.to_thread(part_path.unlink, missing_ok=True)
+                    return "cancelled", 0
+                logger.log(f"PAUSED: {filename} {exc}")
+                await self.wait_until_runnable(task_id)
                 continue
             except StalledTransfer as exc:
                 if has_backup:
@@ -1517,22 +1554,25 @@ class DownloadManager:
                     )
                     continue
                 attempt = await self._handle_failed_attempt(
-                    exc, attempt, is_hls, part_path, filename, image_url, logger
+                    exc, attempt, is_hls, part_path, filename, image_url, logger, task_id
                 )
             except SlowMirror:
                 raise
             except Exception as exc:
+                if self.is_task_cancelled(task_id) or self.is_chapter_cancelled(task_id, folder_name):
+                    await asyncio.to_thread(part_path.unlink, missing_ok=True)
+                    return "cancelled", 0
                 if is_hls and has_backup:
                     # yt-dlp has already retried individual requests/fragments.
                     logger.log(f"WARN: HLS source failed ({type(exc).__name__}).")
                     return "failed", 0
                 attempt = await self._handle_failed_attempt(
-                    exc, attempt, is_hls, part_path, filename, image_url, logger
+                    exc, attempt, is_hls, part_path, filename, image_url, logger, task_id
                 )
         return "failed", 0
 
     async def _handle_failed_attempt(
-        self, exc, attempt, is_hls, part_path, filename, image_url, logger
+        self, exc, attempt, is_hls, part_path, filename, image_url, logger, task_id
     ):
         """Log a failed attempt, back off before the next one, and return its number."""
         if (
@@ -1551,7 +1591,12 @@ class DownloadManager:
             logger.log(
                 f"WARN: {message}. Retrying {filename} in {delay:.1f}s..."
             )
-            await asyncio.sleep(delay)
+            try:
+                async with self._interruptible(task_id):
+                    await asyncio.sleep(delay)
+            except TransferInterrupted:
+                # The next iteration removes the partial and returns cancelled.
+                pass
         else:
             logger.log(f"ERROR: Failed to download {image_url}: {message}")
         return attempt + 1

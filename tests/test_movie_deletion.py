@@ -1,0 +1,143 @@
+import asyncio
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from backend.api.router import delete_task
+from backend.core.downloader import DownloadManager
+from backend.core.limits import ResizableLimiter
+from backend.database.models import Base, DownloadTask
+
+
+class MovieDeletionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.folder = self.root / "movie"
+        self.folder.mkdir()
+        self.existing = self.folder / "finished.mp4"
+        self.existing.write_bytes(b"existing")
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        self.db = self.enterContext(Session(engine))
+        self.db.add(DownloadTask(
+            id="movie", url="https://example.org/movie", status="downloading",
+            title="Movie", output_path=str(self.folder),
+        ))
+        self.db.commit()
+        self.manager = DownloadManager()
+        self.manager.global_item_semaphore = ResizableLimiter(1)
+        self.manager.task_events["movie"] = asyncio.Event()
+        self.manager.task_events["movie"].set()
+        self.enterContext(patch.object(DownloadManager, "get_instance", return_value=self.manager))
+        self.enterContext(patch("backend.api.router.PROJECT_ROOT", self.root))
+        self.enterContext(patch("backend.api.router.get_settings", return_value={"download_dir": str(self.root)}))
+
+    def start_movie(self):
+        item = {
+            "url": "https://example.org/sw.m3u8", "type": "hls", "height": 720,
+            "source": "SW", "filename": "movie.mp4", "alternatives": [
+                {"url": "https://example.org/fl.m3u8", "type": "hls", "height": 720, "source": "FL"},
+            ],
+        }
+        task = asyncio.create_task(self.manager._download_item(
+            None, "movie", "https://example.org/movie", self.folder, 0, item, Mock(), Mock()
+        ))
+        self.manager.task_handles["movie"] = task
+        return task
+
+    async def test_remove_during_hls_stops_worker_without_retry_or_deleting_finished_file(self):
+        started = asyncio.Event()
+        done = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def stream(urls):
+            options = ytdlp.call_args.args[0]
+            hook = options["progress_hooks"][0]
+            with Path(options["outtmpl"]).with_suffix(".part").open("wb") as partial:
+                partial.write(b"partial")
+                loop.call_soon_threadsafe(started.set)
+                for _ in range(200):
+                    if done.wait(0.01):
+                        break
+                    hook({"status": "downloading", "downloaded_bytes": 7})
+            return 1
+
+        with patch("backend.core.media.yt_dlp.YoutubeDL") as ytdlp:
+            ytdlp.return_value.__enter__.return_value.download.side_effect = stream
+            task = self.start_movie()
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                await asyncio.wait_for(delete_task("movie", False, self.db), timeout=1)
+            finally:
+                done.set()
+            self.assertEqual(task.result(), ("cancelled", 0))
+            ytdlp.assert_called_once()
+        self.assertIsNone(self.db.get(DownloadTask, "movie"))
+        self.assertEqual(list(self.folder.iterdir()), [self.existing])
+        self.assertEqual(self.existing.read_bytes(), b"existing")
+
+    async def test_delete_while_waiting_for_capacity_releases_host_and_removes_directory(self):
+        async with self.manager.global_item_semaphore:
+            task = self.start_movie()
+            async with asyncio.timeout(2):
+                while not self.manager.host_semaphores:
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(delete_task("movie", True, self.db), timeout=1)
+            self.assertEqual(task.result(), ("cancelled", 0))
+            self.assertEqual(self.manager.host_semaphores["example.org"].active, 0)
+        self.assertFalse(self.folder.exists())
+        self.assertIsNone(self.db.get(DownloadTask, "movie"))
+
+    async def test_cancel_blocks_queued_fragment_requests_before_any_progress(self):
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def download(urls):
+            loop.call_soon_threadsafe(started.set)
+            release.wait(2)
+            instance.urlopen("https://example.org/next.ts")
+            return 1
+
+        with patch("backend.core.media.yt_dlp.YoutubeDL") as ytdlp:
+            instance = ytdlp.return_value.__enter__.return_value
+            request = instance.urlopen
+            instance.download.side_effect = download
+            task = self.start_movie()
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                self.assertFalse(await self.manager.cancel_task_and_wait("movie", timeout=0))
+                self.assertTrue(self.existing.exists())
+            finally:
+                release.set()
+            self.assertEqual(await asyncio.wait_for(task, timeout=1), ("cancelled", 0))
+            request.assert_not_called()
+            ytdlp.assert_called_once()
+
+    async def test_locked_folder_keeps_stopped_record_and_allows_remove_only(self):
+        with patch("backend.api.router._remove_tree_with_retries", side_effect=PermissionError("locked")):
+            with self.assertRaises(HTTPException) as error:
+                await delete_task("movie", True, self.db)
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(self.db.get(DownloadTask, "movie").status, "error")
+        await delete_task("movie", False, self.db)
+        self.assertTrue(self.existing.exists())
+        self.assertIsNone(self.db.get(DownloadTask, "movie"))
+
+    async def test_keep_files_never_requires_or_removes_a_stored_path_outside_current_root(self):
+        self.db.get(DownloadTask, "movie").output_path = str(self.root.parent)
+        self.db.commit()
+        with patch("backend.api.router._remove_tree_with_retries") as remove:
+            with self.assertRaises(HTTPException) as error:
+                await delete_task("movie", True, self.db)
+            self.assertEqual(error.exception.status_code, 400)
+            await delete_task("movie", False, self.db)
+            remove.assert_not_called()
+        self.assertIsNone(self.db.get(DownloadTask, "movie"))

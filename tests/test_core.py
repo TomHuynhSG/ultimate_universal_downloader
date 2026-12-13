@@ -631,7 +631,7 @@ class HlsFragmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updates, [(100, 500)])
 
     async def test_hls_item_uses_the_per_host_limit_for_fragments(self):
-        manager = DownloadManager.__new__(DownloadManager)
+        manager = DownloadManager()
         manager.host_limit = 6
         manager.host_semaphores = {}
         manager.global_item_semaphore = ResizableLimiter(2)
@@ -641,7 +641,8 @@ class HlsFragmentTests(unittest.IsolatedAsyncioTestCase):
 
         recorded = {}
 
-        def fake_download_video(url, output_path, headers=None, fragment_concurrency=1):
+        def fake_download_video(url, output_path, headers=None, fragment_concurrency=1, *, check_cancelled):
+            check_cancelled()
             recorded["fragment_concurrency"] = fragment_concurrency
             Path(output_path).write_bytes(b"video")
 
@@ -1413,6 +1414,26 @@ class AutoRetryTests(unittest.IsolatedAsyncioTestCase):
 
     def details(self):
         return json.loads(self.row["details"])
+
+    async def test_delete_during_source_lookup_waits_for_browser_cleanup(self):
+        started = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def extract(session):
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                closed.set()
+
+        with patch.object(AutoRetryExtractor, "extract", side_effect=extract):
+            self.manager._enqueue_item((self.task_id, self.url))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            self.assertTrue(await self.manager.cancel_task_and_wait(self.task_id, timeout=1))
+        self.assertTrue(closed.is_set())
+        self.assertFalse(self.manager._cancel_scopes)
+        self.assertFalse(list(self.root.iterdir()))
 
     async def test_unavailable_source_finishes_without_retry_or_output_directory(self):
         with patch.object(AutoRetryExtractor, "extract", side_effect=SourceUnavailable(
