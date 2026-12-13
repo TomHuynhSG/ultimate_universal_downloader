@@ -7,13 +7,23 @@ UUD is a Windows-oriented desktop media downloader with a React interface, FastA
 ## Highlights
 
 - **Bounded concurrency:** separate limits for active tasks, extraction work, items per task, all downloads, and each remote host.
-- **Resilient downloads:** streamed asynchronous writes, retries with backoff, atomic `.part` replacement, delta downloads, and pause/cancel support.
+- **Resilient downloads:** streamed asynchronous writes batched at 256 KiB, retries with backoff, atomic `.part` replacement, delta downloads, and pause/cancel support.
 - **Persistent state:** SQLite WAL mode, batched progress snapshots, recovery of interrupted tasks, and task/subfolder status tracking.
-- **Responsive UI:** adaptive polling, memoized task cards, lazy thumbnails, incremental history rendering, ETA, logs, and partial-failure indicators.
+- **Responsive UI:** incremental polling, memoized task cards, lazy thumbnails, incremental history rendering, ETA, logs, and partial-failure indicators.
 - **Direct-first extraction:** plugins use HTTP/JSON metadata whenever possible. Playwright is an optional compatibility fallback for sites that genuinely require JavaScript execution.
 - **Safer filesystem and API behavior:** validated URLs, hostname-aware plugin routing, path containment, Windows-safe names, and guarded file deletion.
 
-Built-in extractors currently cover AllManga, AllPornComic, E-Hentai, EightMuses, HentaiFox, HentaiRead, Hitomi, Luscious, MangaHere, NHentai, NovelCrow, WeebCentral, and X/Twitter. Sites change frequently, so extractor support is best effort.
+Built-in extractors currently cover AllManga, AllPornComic, E-Hentai, EightMuses, HentaiFox, HentaiRead, Hitomi, Luscious, MangaHere, NHentai, NovelCrow, SexTB, WeebCentral, and X/Twitter. Sites change frequently, so extractor support is best effort.
+
+### SexTB movie pages
+
+Paste a single `https://sextb.net/<movie-slug>` link. Enable **Allow Playwright fallback** and install Chromium with `playwright install chromium`. This plugin opens a temporary visible Chromium window for the site's public player. Leave it open during extraction. If the player asks for manual confirmation, use the window before the configured request timeout expires. No browser profile is saved.
+
+The plugin tries **SW → FL → ST → DD**, then any remaining public sources in page order. It stops at the first verified **720p** option. If none is available across all sources, it chooses **1080p**, then the highest available lower resolution. The first source wins ties. VIP buttons are skipped, and automatic download retries rotate the source order. Install FFmpeg on PATH for streams with separate audio and video.
+
+Movies are saved as `[Actress 1, Actress 2] <code> <description>.mp4`. Names appear once in credit order. The plugin omits the prefix when no names are available and shortens unusually long casts at a name boundary to keep the movie code intact. It removes `[Reducing Mosaic]`, `[English Subtitle]`, and `[Uncensored L**ked]` from the title and preserves code suffixes such as `-RM` and `-SUB`.
+
+When the page lists no public sources, the dashboard shows **Source unavailable** and the queue moves on without opening the player. Use **Restart** to check again later. HLS progress uses completed fragments when available, so it can differ slightly from the terminal's byte estimate. The app reserves 100% for the finished file.
 
 ## Architecture
 
@@ -41,6 +51,10 @@ The main components are:
 - `frontend/src/`: React application and styling.
 - `tests/`: Python regression tests for core safety and concurrency behavior.
 
+The dashboard sends task IDs, update timestamps and the current priority ID to `POST /api/downloads/sync`. The response includes the ordered IDs of up to 250 tasks and full records for new or changed tasks. Returning to a visible window refreshes the list immediately. The original `GET /api/downloads` endpoint remains available for full listings.
+
+The thumbnail proxy caches up to 128 images or 64 MiB of image data, whichever limit it reaches first. It shares concurrent requests for the same URL and referer and allows up to six simultaneous thumbnail fetches, separate from media downloads.
+
 ## Installation and Development
 
 On Windows, run `Install_UUD.bat`, then `Start_UUD.bat`. Manual setup:
@@ -63,6 +77,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q main.py backend plugins tests
 cd frontend
 npm run dev
+node --test tests/downloadSync.test.js
 npm run lint
 npm run build
 ```
@@ -115,10 +130,12 @@ Create one module in `plugins/` containing a `BaseExtractor` subclass. `URLS` en
 | `folder` | No | Logical chapter/album subfolder |
 | `filename` | No | Explicit output filename; the engine sanitizes it |
 | `type` | No | Use `hls` for an HLS manifest; normal files need no type |
+| `height` | No | Require this exact video height from an HLS master playlist |
+| `long_filename` | No | Allow up to 220 characters for descriptive movie filenames |
 
 Prefer dictionaries because they preserve referers and grouping. Do not download media bytes inside the plugin—the core downloader handles streaming, retries, limits, cancellation, and atomic files.
 
-Filenames are capped at 120 characters. Sanitizing trims the **tail**, so keep anything that distinguishes one item from another—an index, an ID—short and let the descriptive part absorb the truncation; a name whose unique part is trimmed away would otherwise resolve to the same destination as its neighbour. The engine deduplicates identical destinations within a folder as a safety net (`file.mp4`, `file_2.mp4`), but a plugin that names its own files should not depend on it.
+Filenames default to a 120-character limit. SexTB opts into the longer movie limit. Keep IDs and indexes at the start so they survive truncation. The engine also numbers duplicate destinations within a folder (`file.mp4`, `file_2.mp4`).
 
 ### Production template
 

@@ -7,6 +7,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MAX_FILENAME_LENGTH = 120
+MAX_MOVIE_FILENAME_LENGTH = 220
 WINDOWS_RESERVED_NAMES = {
     "CON",
     "PRN",

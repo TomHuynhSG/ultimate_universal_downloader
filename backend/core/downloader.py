@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import json
 import os
 import re
+import stat
 import threading
 import time
 import urllib.parse
@@ -18,6 +20,8 @@ from backend.core.config import get_settings
 from backend.core.limits import ResizableLimiter
 from backend.core.media import MediaProcessor
 from backend.core.paths import (
+    MAX_FILENAME_LENGTH,
+    MAX_MOVIE_FILENAME_LENGTH,
     PROJECT_ROOT,
     resolve_within,
     sanitize_component,
@@ -26,6 +30,7 @@ from backend.core.paths import (
     unique_filename,
 )
 from backend.database.models import DownloadTask, SessionLocal
+from backend.plugins.base import SourceUnavailable
 from backend.plugins.manager import PluginManager
 from backend.plugins.utils import resize_runtime_extraction_limit
 
@@ -56,6 +61,8 @@ LOW_SPEED_BYTES_PER_SECOND = 16 * 1024
 # Reconnects that moved data forward are free; a stalled connection that
 # delivered nothing counts as an ordinary failed attempt instead.
 MAX_FREE_RECONNECTS = 10
+WRITE_BUFFER_BYTES = 256 * 1024
+PROGRESS_INTERVAL_SECONDS = 0.5
 
 
 class StalledTransfer(RuntimeError):
@@ -155,6 +162,109 @@ def _utcnow():
     return datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
 
 
+def _hls_progress_hook(report):
+    """Forward yt-dlp worker updates to the same byte reporter as direct files."""
+    loop = asyncio.get_running_loop()
+    lock = threading.Lock()
+    tracks = {}
+    track_count = 1
+    next_report = 0.0
+
+    def hook(event):
+        nonlocal next_report, track_count
+        status = event.get("status")
+        if status not in {"downloading", "finished"}:
+            return
+        with lock:
+            now = time.monotonic()
+            if status != "finished" and now < next_report:
+                return
+            next_report = now + PROGRESS_INTERVAL_SECONDS / 2
+            info = event.get("info_dict") or {}
+            key = info.get("format_id") or event.get("filename")
+            # yt-dlp resets its counters between separate video and audio files.
+            if info.get("acodec") == "none" or info.get("vcodec") == "none":
+                track_count = 2
+            prev_bytes, prev_fraction = tracks.get(key, (0, 0))
+            received = max(prev_bytes, event.get("downloaded_bytes") or 0)
+            total = event.get("total_bytes") or event.get("total_bytes_estimate")
+            fragments = event.get("fragment_count")
+            if status == "finished":
+                fraction = 1.0
+            elif fragments and event.get("fragment_index") is not None:
+                # The running byte estimate fluctuates as parallel fragments arrive.
+                fraction = event["fragment_index"] / fragments
+            else:
+                fraction = received / total if total else 0
+            tracks[key] = (received, max(prev_fraction, fraction))
+            downloaded = sum(size for size, _ in tracks.values())
+            # Reserve 100% for successful postprocessing and atomic rename.
+            progress = min(0.99, sum(part for _, part in tracks.values()) / track_count)
+            expected = downloaded / progress if progress else None
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(report, downloaded, expected)
+
+    return hook
+
+
+def _file_size(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return 0
+    return info.st_size if stat.S_ISREG(info.st_mode) else 0
+
+
+def _prepare_destination(output_path, subfolder, filename, is_hls):
+    """Run path resolution and filesystem checks together off the event loop."""
+    directory = resolve_within(output_path, subfolder) if subfolder else Path(output_path)
+    target = resolve_within(directory, filename)
+    partial = target.with_name(
+        f"{target.stem}.part{target.suffix}" if is_hls else f"{target.name}.part"
+    )
+    if is_hls and len(target.name) > MAX_FILENAME_LENGTH:
+        # yt-dlp adds format IDs and fragment numbers to its working paths.
+        digest = hashlib.sha256(target.name.encode("utf-8")).hexdigest()[:24]
+        partial = target.with_name(f"{digest}.part{target.suffix}")
+    size = _file_size(target)
+    if not size:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not is_hls:
+            # Only resume bytes written by this invocation.
+            partial.unlink(missing_ok=True)
+    return target, partial, size
+
+
+@asynccontextmanager
+async def _buffered_output(path, mode):
+    """Batch small network chunks into bounded writes to the file executor."""
+    async with aiofiles.open(path, mode) as handle:
+        pending = bytearray()
+
+        async def write(chunk):
+            nonlocal pending
+            if not pending and len(chunk) >= WRITE_BUFFER_BYTES:
+                await handle.write(chunk)
+                return
+            pending.extend(chunk)
+            if len(pending) >= WRITE_BUFFER_BYTES:
+                data, pending = pending, bytearray()
+                await handle.write(data)
+
+        try:
+            yield write
+        finally:
+            # A pause, stall or transport error must preserve the tail for Range.
+            if pending:
+                await handle.write(pending)
+
+
+def _filename_limit(item):
+    if isinstance(item, dict) and item.get("long_filename"):
+        return MAX_MOVIE_FILENAME_LENGTH
+    return MAX_FILENAME_LENGTH
+
+
 def _item_filename(index, item):
     """Resolve the on-disk filename the downloader will use for one media item."""
     image_url = item if isinstance(item, str) else item.get("url") or ""
@@ -163,7 +273,9 @@ def _item_filename(index, item):
     url_path = urllib.parse.unquote(urllib.parse.urlparse(image_url).path)
     url_name = Path(url_path).name
     if explicit_filename:
-        filename = sanitize_filename(explicit_filename, fallback=f"{index + 1:03d}.bin")
+        filename = sanitize_filename(
+            explicit_filename, fallback=f"{index + 1:03d}.bin", max_length=_filename_limit(item)
+        )
     elif Path(url_name).suffix.lower() in KNOWN_EXTENSIONS:
         filename = sanitize_filename(url_name, fallback=f"{index + 1:03d}.bin")
     else:
@@ -186,7 +298,7 @@ def _assign_unique_filenames(items):
     for index, item in enumerate(items):
         folder = "" if isinstance(item, str) else item.get("folder", "")
         taken = taken_by_folder.setdefault(folder, set())
-        resolved = unique_filename(_item_filename(index, item), taken)
+        resolved = unique_filename(_item_filename(index, item), taken, max_length=_filename_limit(item))
         taken.add(resolved.lower())
         if isinstance(item, str):
             items[index] = {"url": item, "filename": resolved}
@@ -625,9 +737,9 @@ class DownloadManager:
     @asynccontextmanager
     async def download_slot(self, url):
         hostname = (urllib.parse.urlparse(url).hostname or "unknown").lower()
-        host_semaphore = self.host_semaphores.setdefault(
-            hostname, ResizableLimiter(self.host_limit)
-        )
+        host_semaphore = self.host_semaphores.get(hostname)
+        if host_semaphore is None:
+            host_semaphore = self.host_semaphores[hostname] = ResizableLimiter(self.host_limit)
         async with host_semaphore:
             async with self.global_item_semaphore:
                 yield
@@ -763,11 +875,39 @@ class DownloadManager:
             extractor = self.plugin_manager.get_extractor(url, progress_callback=extraction_progress)
             if not extractor:
                 raise RuntimeError(f"No supported plugin found for {url}")
+            extractor.retry_index = auto_retries
             logger.log(f"Matched plugin: {extractor.__class__.__name__}")
 
             timeout = get_settings()["request_timeout_seconds"]
             async with AsyncSession(impersonate="chrome", timeout=timeout) as session:
-                extracted_urls = await extractor.extract(session)
+                try:
+                    extracted_urls = await extractor.extract(session)
+                except SourceUnavailable as exc:
+                    logger.log(f"Source unavailable: {exc}")
+                    if exc.detail:
+                        logger.log(exc.detail)
+                    snapshot = await asyncio.to_thread(_task_snapshot, task_id)
+                    if (
+                        not self.is_task_cancelled(task_id)
+                        and snapshot
+                        and snapshot["status"] not in {"deleted", "cancelled"}
+                    ):
+                        await asyncio.to_thread(
+                            _update_task,
+                            task_id,
+                            title=extractor.title,
+                            status="failed",
+                            details=json.dumps({
+                                "_cancelled": sorted(self.get_cancelled_chapters(task_id)),
+                                "_auto_retries": auto_retries,
+                                "_meta": {
+                                    "phase": "unavailable",
+                                    "message": str(exc),
+                                    "total_time_seconds": int(time.monotonic() - pipeline_started),
+                                },
+                            }),
+                        )
+                    return
                 extraction_seconds = time.monotonic() - extraction_started
                 logger.log(
                     f"Extraction finished in {extraction_seconds:.2f}s. Title: {extractor.title}"
@@ -918,7 +1058,11 @@ class DownloadManager:
                     last_transferred = 0
                     last_tick = time.monotonic()
                     while not finished.is_set():
-                        await asyncio.sleep(0.5)
+                        try:
+                            await asyncio.wait_for(finished.wait(), timeout=PROGRESS_INTERVAL_SECONDS)
+                            return
+                        except TimeoutError:
+                            pass
                         cancelled_now = self.get_cancelled_chapters(task_id)
                         async with state_lock:
                             for chapter in cancelled_now:
@@ -963,14 +1107,13 @@ class DownloadManager:
                             self._cancel_task(task_id)
                             return
 
-                producer_task = asyncio.create_task(producer())
-                workers = [asyncio.create_task(worker()) for _ in range(worker_count)]
-                updater = asyncio.create_task(progress_updater())
-                await producer_task
-                await work_queue.join()
-                await asyncio.gather(*workers)
-                finished.set()
-                await updater
+                async with asyncio.TaskGroup() as pipeline:
+                    pipeline.create_task(progress_updater())
+                    for _ in range(worker_count):
+                        pipeline.create_task(worker())
+                    await producer()
+                    await work_queue.join()
+                    finished.set()
 
                 snapshot = await asyncio.to_thread(_task_snapshot, task_id)
                 if (
@@ -1094,32 +1237,20 @@ class DownloadManager:
         filename = _item_filename(index, item)
         is_hls = media_type == "hls" or url_path.lower().endswith(".m3u8")
 
-        target_directory = resolve_within(output_path, subfolder) if subfolder else Path(output_path)
-        file_path = resolve_within(target_directory, filename)
-        await asyncio.to_thread(file_path.parent.mkdir, parents=True, exist_ok=True)
-
-        if await asyncio.to_thread(file_path.is_file):
-            size = await asyncio.to_thread(file_path.stat)
-            if size.st_size > 0:
-                logger.log(f"SKIPPED: {filename} already exists")
-                return "skipped", size.st_size
+        file_path, part_path, size = await asyncio.to_thread(
+            _prepare_destination, output_path, subfolder, filename, is_hls
+        )
+        if size:
+            logger.log(f"SKIPPED: {filename} already exists")
+            return "skipped", size
 
         referer = item.get("referer") if isinstance(item, dict) else None
         headers = {"Referer": referer or task_url}
         timeout = get_settings()["request_timeout_seconds"]
 
-        part_path = (
-            file_path.with_name(f"{file_path.stem}.part{file_path.suffix}")
-            if is_hls
-            else file_path.with_name(f"{file_path.name}.part")
-        )
-        if not is_hls:
-            # Resume only bytes written by this invocation. A partial file left
-            # by an older run may refer to different content at the same URL.
-            await asyncio.to_thread(part_path.unlink, missing_ok=True)
-
         attempt = 0
         free_reconnects = 0
+        first_request = True
         while attempt < 3:
             if self.is_task_cancelled(task_id) or self.is_chapter_cancelled(
                 task_id, folder_name
@@ -1128,6 +1259,11 @@ class DownloadManager:
                 return "cancelled", 0
             try:
                 if is_hls:
+                    options = {}
+                    if isinstance(item, dict) and item.get("height"):
+                        options["height"] = item["height"]
+                    if on_progress is not None:
+                        options["progress_hook"] = _hls_progress_hook(on_progress)
                     async with self.download_slot(image_url):
                         await asyncio.to_thread(
                             MediaProcessor.download_video,
@@ -1135,6 +1271,7 @@ class DownloadManager:
                             str(part_path),
                             headers,
                             self.host_limit,
+                            **options,
                         )
                     if self.is_task_cancelled(task_id) or self.is_chapter_cancelled(task_id, folder_name):
                         await asyncio.to_thread(part_path.unlink, missing_ok=True)
@@ -1145,14 +1282,10 @@ class DownloadManager:
                     return "success", size
 
                 request_headers = dict(headers)
-                resume_from = 0
-                # Any partial file here was written by an earlier connection of
-                # this call, since a stale one was removed before the loop.
-                if await asyncio.to_thread(part_path.is_file):
-                    partial_stat = await asyncio.to_thread(part_path.stat)
-                    resume_from = partial_stat.st_size
-                    if resume_from:
-                        request_headers["Range"] = f"bytes={resume_from}-"
+                resume_from = 0 if first_request else await asyncio.to_thread(_file_size, part_path)
+                first_request = False
+                if resume_from:
+                    request_headers["Range"] = f"bytes={resume_from}-"
 
                 async with self.download_slot(image_url):
                     async with _open_stream(
@@ -1211,7 +1344,7 @@ class DownloadManager:
                         expected_total = (
                             initial_size + expected_size if expected_size is not None else None
                         )
-                        async with aiofiles.open(part_path, write_mode) as handle:
+                        async with _buffered_output(part_path, write_mode) as write:
                             async for chunk in _watched_chunks(
                                 response,
                                 self.stall_timeout,
@@ -1225,7 +1358,7 @@ class DownloadManager:
                                     cancelled_during_transfer = True
                                     break
                                 if chunk:
-                                    await handle.write(chunk)
+                                    await write(chunk)
                                     response_written += len(chunk)
                                     if on_progress:
                                         on_progress(initial_size + response_written, expected_total)

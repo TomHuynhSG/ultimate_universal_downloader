@@ -1,0 +1,364 @@
+import asyncio
+import unittest
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from bs4 import BeautifulSoup
+from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+from backend.core.downloader import _assign_unique_filenames, _item_filename
+from backend.core.media import MediaProcessor
+from backend.plugins.base import SourceUnavailable
+from backend.plugins.manager import PluginManager
+from plugins.sextb import (
+    SexTBExtractor,
+    _movie_candidates,
+    _movie_name,
+    _movie_slug,
+    _playlist_height,
+    _probe,
+    _sources,
+)
+
+
+PAGE = """
+<h1 class="film-info-title"><span>SNOS-234-RM</span>[LTX] Movie</h1>
+<meta property="og:image" content="/poster.jpg">
+<div class="episode-list">
+  <button class="btn-player episode active" data-id="11">F4</button>
+  <button class="btn-player episode" data-id="12">SW</button>
+  <button class="btn-player episode" data-id="12">SW</button>
+  <button class="btn-player episode" data-id="13" disabled>FL</button>
+  <button class="btn-player episode disabled" data-id="16">DD</button>
+  <button class="btn-player episode" data-id="17" aria-disabled="true">FL</button>
+  <button class="btn-player episode" data-id="0">DD</button>
+  <button class="btn-player vip" data-id="14">VIP 1</button>
+  <button class="btn-player episode" data-id="15">ST</button>
+</div>
+<iframe id="IframeTrailer" data-src="https://example.org/trailer"></iframe>
+"""
+MASTER = """#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360
+360.m3u8
+#EXT-X-STREAM-INF:RESOLUTION=1280x720,BANDWIDTH=2500000
+720.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080
+1080.m3u8
+"""
+
+
+class SexTBTests(unittest.IsolatedAsyncioTestCase):
+    def test_routing_movie_codes_and_opaque_slugs(self):
+        manager = PluginManager()
+        manager.load_plugins()
+        for slug in ("mide-083-rm", "fsdss-483-rm", "unh7t5mn", "wuxdw8gly", "sero-0159-rm"):
+            url = f"https://sextb.net/{slug}?ref=test"
+            self.assertEqual(manager.get_extractor(url).__class__.__name__, "SexTBExtractor")
+            self.assertEqual(_movie_slug(url), slug)
+        self.assertIsNone(manager.get_extractor("https://notsextb.net/test"))
+        for url in ("https://sextb.net/", "https://sextb.net/../test", "https://sextb.net.example.org/a"):
+            with self.assertRaises(ValueError):
+                _movie_slug(url)
+
+    def test_only_unique_available_public_buttons_are_candidates(self):
+        self.assertEqual(_sources(BeautifulSoup(PAGE, "html.parser")), {"11": "F4", "12": "SW", "15": "ST"})
+
+    async def test_resolution_wins_across_mirrors_and_source_order_breaks_ties(self):
+        page = MagicMock()
+        page.goto = AsyncMock()
+        page.is_closed.return_value = False
+        page.locator.return_value.count = AsyncMock(return_value=5)
+        button = page.locator.return_value.first
+        button.wait_for = AsyncMock()
+        button.count = AsyncMock(return_value=1)
+        button.get_attribute = AsyncMock(return_value="episode active")
+        buttons = "".join(
+            f'<button class="episode" data-id="{index}">{label}</button>'
+            for index, label in enumerate(["DD", "F4", "ST", "FL", "SW"], 1)
+        )
+        session = AsyncMock()
+        session.get.return_value = SimpleNamespace(
+            status_code=200, text=f'<div class="episode-list">{buttons}</div>'
+        )
+        visited = []
+        plugin = SexTBExtractor("https://sextb.net/test", lambda info: visited.append(info["source"]))
+
+        async def use_page(session, slug, sources, timeout):
+            return await plugin._select_source(page, session, slug, sources, timeout)
+
+        async def candidates(*args):
+            label = visited[-1]
+            for height in options.get(label, ()):
+                yield {"url": f"https://example.org/{label}.mp4", "height": height}
+            raise TimeoutError()
+
+        order = ["SW", "FL", "ST", "DD", "F4"]
+        cases = [
+            ({"SW": [1080], "FL": [720], "ST": [720]}, "FL", 720, order[:2]),
+            ({"SW": [480, 720], "FL": [720]}, "SW", 720, order[:1]),
+            ({"SW": [1080], "DD": [480], "F4": [720]}, "F4", 720, order),
+            ({"SW": [480], "ST": [1080], "DD": [1080]}, "ST", 1080, order),
+            ({"SW": [360], "FL": [480], "DD": [480]}, "FL", 480, order),
+        ]
+        with (
+            patch("plugins.sextb.get_settings", return_value={"request_timeout_seconds": 5}),
+            patch.object(plugin, "_from_player", use_page),
+            patch("plugins.sextb._movie_candidates", candidates),
+        ):
+            for options, winner, height, expected_order in cases:
+                with self.subTest(options=options):
+                    visited.clear()
+                    item, = await plugin.extract(session)
+                    self.assertEqual(visited, expected_order)
+                    self.assertEqual(item["url"], f"https://example.org/{winner}.mp4")
+                    self.assertEqual(item["height"], height)
+                    self.assertEqual(item["filename"], "test.mp4")
+
+    def test_playlist_selects_highest_lower_rendition_and_skips_4k(self):
+        lower = MASTER.replace("1280x720", "854x480").replace("1920x1080", "3840x2160")
+        self.assertEqual(_playlist_height(lower), 480)
+        self.assertIsNone(_playlist_height("#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=3840x2160\n4k.m3u8"))
+
+    async def test_opaque_slug_uses_movie_code_and_returns_one_file(self):
+        plugin = SexTBExtractor("https://sextb.net/unh7t5mn")
+        session = AsyncMock()
+        session.get.return_value = SimpleNamespace(status_code=200, text=PAGE)
+        item = {"url": "https://example.org/master.m3u8", "type": "hls", "height": 720}
+        with patch("plugins.sextb.get_settings", return_value={"request_timeout_seconds": 10}), patch.object(
+            plugin, "_from_player", return_value=item
+        ) as player:
+            result = await plugin.extract(session)
+        player.assert_awaited_once_with(session, "unh7t5mn", {"11": "F4", "12": "SW", "15": "ST"}, 10)
+        self.assertEqual(list(player.await_args.args[2].values()), ["SW", "ST", "F4"])
+        self.assertEqual(plugin.thumbnail, "https://sextb.net/poster.jpg")
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["filename"], "SNOS-234-RM [LTX] Movie.mp4")
+
+    async def test_automatic_retry_starts_with_another_mirror(self):
+        plugin = SexTBExtractor("https://sextb.net/unh7t5mn")
+        plugin.retry_index = 1
+        session = AsyncMock()
+        session.get.return_value = SimpleNamespace(status_code=200, text=PAGE)
+        settings = {"request_timeout_seconds": 10}
+        with patch("plugins.sextb.get_settings", return_value=settings), patch.object(
+            plugin, "_from_player", return_value={"url": "https://example.org/movie.mp4", "height": 480}
+        ) as player:
+            items = await plugin.extract(session)
+        self.assertEqual(list(player.await_args.args[2].values()), ["ST", "F4", "SW"])
+        self.assertEqual(items[0]["filename"], "SNOS-234-RM [LTX] Movie.mp4")
+
+    def test_only_specified_edition_labels_are_removed_anywhere_in_title(self):
+        for html in (
+            '<meta property="og:title" content="MIDE-083-RM [LTX] [Reducing Mosaic] Movie [English Subtitle]">',
+            '<h1>MIDE-083-RM [english subtitle][LTX] Movie [Reducing  Mosaic]<br>Translation</h1>',
+            '<h1>MIDE-083-RM [LTX] [Uncensored L**ked] Movie</h1>',
+        ):
+            with self.subTest(html=html):
+                soup = BeautifulSoup(html, "html.parser")
+                self.assertEqual(_movie_name(soup, "mide-083-rm")[1], "MIDE-083-RM [LTX] Movie.mp4")
+
+    def test_gvh_filename_preserves_ltx_and_description(self):
+        description = "Sex Appeal PA Chairman And Evil Brat Student Council Eimi Fukada"
+        html = f'<meta property="og:title" content="GVH-025-RM [LTX] [Reducing Mosaic] {description}">'
+        code, name = _movie_name(BeautifulSoup(html, "html.parser"), "gvh-025-rm")
+        self.assertEqual(code, "GVH-025-RM")
+        self.assertEqual(name, f"GVH-025-RM [LTX] {description}.mp4")
+
+    def test_actress_prefix_uses_credit_order_and_preserves_title(self):
+        description = (
+            "Reverse PtoM Sex With Uncle Who Fills Pussy Dripping With Love Juice "
+            "With Thick Cunnilingus And Insatiable Cock Hoshimiya Ichika"
+        )
+        html = """
+            <script type="application/ld+json">
+            {"@graph":[{"@type":"VideoObject","actor":[
+                {"@type":"Person","name":"Ichika Hoshimiya"}
+            ]}]}
+            </script>
+        """ + f'<meta property="og:title" content="JUR-374-RM [LTX] [Reducing Mosaic] {description}">'
+        code, name = _movie_name(BeautifulSoup(html, "html.parser"), "1j5vftclr")
+        self.assertEqual(code, "JUR-374-RM")
+        self.assertEqual(name, f"[Ichika Hoshimiya] JUR-374-RM [LTX] {description}.mp4")
+
+    async def test_multiple_credits_and_unavailable_movie_skip_browser(self):
+        html = """
+            <script type="application/ld+json">
+            {"@graph":[{"@type":"VideoObject","actor":[
+                {"name":"Aya Kisaki"}, {"name":"Reon Otowa"}, {"name":"Akari Asagiri"}
+            ]}]}
+            </script>
+            <i class="favorite-actress" data-name="aya kisaki"></i>
+            <h1>SW-168-RM [LTX] [Reducing Mosaic] Movie</h1>
+            <div class="episode-list"><div class="coming-soon">Updating links</div></div>
+        """
+        soup = BeautifulSoup(html, "html.parser")
+        code, filename = _movie_name(soup, "sw-168-rm")
+        self.assertEqual(code, "SW-168-RM")
+        self.assertEqual(filename, "[Aya Kisaki, Reon Otowa, Akari Asagiri] SW-168-RM [LTX] Movie.mp4")
+        plugin = SexTBExtractor("https://sextb.net/sw-168-rm")
+        session = AsyncMock()
+        session.get.return_value = SimpleNamespace(status_code=200, text=html)
+        with patch.object(plugin, "_from_player") as player:
+            with self.assertRaisesRegex(SourceUnavailable, "updating this movie"):
+                await plugin.extract(session)
+        player.assert_not_awaited()
+        session.get.assert_awaited_once()
+
+    def test_large_cast_preserves_whole_names_and_movie_code(self):
+        credits = "".join(
+            f'<i class="favorite-actress" data-name="Credit {index}"></i>' for index in range(50)
+        )
+        soup = BeautifulSoup(f"<h1>ABC-123 Movie</h1>{credits}", "html.parser")
+        filename = _movie_name(soup, "abc-123")[1]
+        self.assertLessEqual(len(filename), 220)
+        self.assertRegex(filename, r"^\[Credit 0(?:, Credit \d+)+, \.\.\.\] ABC-123.*\.mp4$")
+
+    def test_actress_fallback_uses_movie_credit_and_ignores_unrelated_links(self):
+        html = """
+            <script type="application/ld+json">invalid</script>
+            <a href="/actress/other">Other</a>
+            <h1>ABC-123 Movie</h1>
+            <i class="favorite-actress" data-name="First   Last"></i>
+            <i class="favorite-actress" data-name="Another Name"></i>
+        """
+        soup = BeautifulSoup(html, "html.parser")
+        self.assertEqual(_movie_name(soup, "abc-123")[1], "[First Last, Another Name] ABC-123 Movie.mp4")
+
+    async def test_subtitled_edition_keeps_its_own_filename(self):
+        plugin = SexTBExtractor("https://sextb.net/start-333-sub")
+        session = AsyncMock()
+        description = (
+            "A careful life with Suzu, who has just started dating, and sometimes slow, "
+            "sometimes passionately and at the mercy of her passionate, powerful girlfriend Honjo Suzu"
+        )
+        session.get.return_value = SimpleNamespace(
+            status_code=200,
+            text=PAGE + f'<meta property="og:title" content="START-333-SUB [English Subtitle] {description}">',
+        )
+        with patch("plugins.sextb.get_settings", return_value={"request_timeout_seconds": 10}), patch.object(
+            plugin, "_from_player", return_value={"url": "https://example.org/movie.mp4", "height": 720}
+        ):
+            result = await plugin.extract(session)
+        expected = f"START-333-SUB {description}.mp4"
+        self.assertEqual(result[0]["filename"], expected)
+        _assign_unique_filenames(result)
+        self.assertEqual(_item_filename(0, result[0]), expected)
+
+    async def test_missing_sources_and_disabled_playwright(self):
+        plugin = SexTBExtractor("https://sextb.net/unh7t5mn")
+        session = AsyncMock()
+        with patch("plugins.sextb.get_settings", return_value={
+            "request_timeout_seconds": 10, "use_playwright": False
+        }):
+            session.get.return_value = SimpleNamespace(status_code=200, text="<html></html>")
+            with self.assertRaisesRegex(RuntimeError, "public movie sources"):
+                await plugin.extract(session)
+            session.get.return_value = SimpleNamespace(status_code=200, text=PAGE)
+            with self.assertRaisesRegex(RuntimeError, "Enable Playwright"):
+                await plugin.extract(session)
+
+    async def test_missing_and_failed_sources_fall_through(self):
+        page = MagicMock()
+        page.goto = AsyncMock()
+        page.locator.return_value.count = AsyncMock(side_effect=[0, 3])
+        page.query_selector = AsyncMock(return_value=None)
+        button = page.locator.return_value.first
+        button.wait_for = AsyncMock()
+        button.count = AsyncMock(side_effect=[0, 1, 1])
+        button.get_attribute = AsyncMock(return_value="episode")
+        button.click = AsyncMock()
+        plugin = SexTBExtractor("https://sextb.net/test")
+        expected = {"url": "https://example.org/720.mp4", "height": 720}
+
+        async def candidates(*args):
+            if button.click.await_count == 1:
+                raise TimeoutError()
+            yield expected
+
+        with patch("plugins.sextb._movie_candidates", candidates):
+            result = await plugin._select_source(
+                page, None, "test", {"1": "F4", "2": "DD", "3": "ST", "4": "SW"}, 10
+            )
+        self.assertEqual(result, expected)
+        self.assertEqual(button.click.await_count, 2)
+        self.assertEqual(page.goto.await_count, 2)
+
+    async def test_playlist_arriving_during_covered_play_click_is_used(self):
+        old_frame = MagicMock()
+        frame = MagicMock()
+        frame.is_detached.return_value = False
+        frame.url = "https://example.org/embed"
+        frame.locator.return_value.evaluate_all = AsyncMock(return_value=[])
+        play = frame.locator.return_value.first
+        play.is_visible = AsyncMock(return_value=True)
+        master = "https://example.org/master.m3u8"
+        playlists = [(old_frame, "https://example.org/old.m3u8")]
+
+        async def covered_button(**kwargs):
+            playlists.append((frame, master))
+            raise PlaywrightTimeout("overlay intercepts pointer events")
+
+        play.click = AsyncMock(side_effect=covered_button)
+        item = {"url": master, "height": 720, "type": "hls"}
+        with (
+            patch("plugins.sextb._player_frame", side_effect=[old_frame, frame, frame]),
+            patch("plugins.sextb._probe", return_value=item) as probe,
+            patch("plugins.sextb.PLAY_GRACE_SECONDS", 0),
+            patch("plugins.sextb.asyncio.sleep", new=AsyncMock()),
+        ):
+            result = await asyncio.wait_for(
+                anext(_movie_candidates(MagicMock(), None, playlists, 10, old_frame)), timeout=2
+            )
+        self.assertEqual(result, item)
+        old_frame.locator.assert_not_called()
+        play.click.assert_awaited_once()
+        probe.assert_awaited_once_with(None, master, frame.url, 10)
+
+    async def test_probe_checks_public_master_and_preserves_referer(self):
+        async def chunks():
+            yield MASTER[:50].encode()
+            yield MASTER[50:].encode()
+
+        @asynccontextmanager
+        async def stream(*args, **kwargs):
+            self.assertEqual(kwargs["headers"], {"Referer": "https://example.org/player"})
+            yield SimpleNamespace(status_code=200, aiter_content=chunks)
+
+        url = "https://example.org/master.m3u8"
+        session = SimpleNamespace(stream=stream)
+        with patch("plugins.sextb._public_media", return_value=True):
+            item = await _probe(session, url, "https://example.org/player", 10)
+        self.assertEqual(item["url"], url)
+        self.assertEqual(item["height"], 720)
+        self.assertEqual(item["type"], "hls")
+        self.assertEqual(_playlist_height(MASTER.replace("1280x720", "854x480")), 1080)
+        self.assertIsNone(_playlist_height("<html>720p</html>"))
+        for url in ("file:///movie", "http://127.0.0.1/a", "http://user@host/a"):
+            self.assertIsNone(await _probe(None, url, "https://example.org/player", 10))
+
+    async def test_direct_mp4_probe_rejects_html_and_inaccessible_files(self):
+        url = "https://example.org/video.mp4"
+        referer = "https://example.org/player"
+        session = AsyncMock()
+        session.head.side_effect = [
+            SimpleNamespace(status_code=403, headers={}),
+            SimpleNamespace(status_code=200, headers={"content-type": "text/html"}),
+            SimpleNamespace(status_code=200, headers={"content-type": "video/mp4"}),
+        ]
+        with patch("plugins.sextb._public_media", return_value=True):
+            self.assertIsNone(await _probe(session, url, referer, 10, mp4_height=720))
+            self.assertIsNone(await _probe(session, url, referer, 10, mp4_height=720))
+            self.assertEqual(
+                await _probe(session, url, referer, 10, mp4_height=1080),
+                {"url": url, "referer": referer, "height": 1080},
+            )
+
+    def test_master_download_selects_exact_height_with_audio(self):
+        with patch("backend.core.media.yt_dlp.YoutubeDL") as downloader:
+            MediaProcessor.download_video("https://example.org/master.m3u8", "out.mp4", height=720)
+        self.assertEqual(
+            downloader.call_args.args[0]["format"],
+            "bestvideo[height=720]+bestaudio/best[height=720]",
+        )
+        self.assertFalse(downloader.call_args.args[0]["skip_unavailable_fragments"])

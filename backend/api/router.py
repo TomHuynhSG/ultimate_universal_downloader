@@ -12,6 +12,7 @@ import uuid
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from weakref import WeakValueDictionary
 
 from curl_cffi.requests import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -32,10 +33,10 @@ FINISHED_STATUSES = {"completed", "completed_with_errors", "error", "failed"}
 FAILED_STATUSES = FINISHED_STATUSES - {"completed"}
 LOG_ID_PATTERN = re.compile(r"[A-Fa-f0-9-]{8,36}")
 PROXY_CACHE_MAX_ITEMS = 128
+PROXY_CACHE_MAX_BYTES = 64 * 1024 * 1024
 PROXY_CACHE_TTL_SECONDS = 3600
 PROXY_MAX_BYTES = 20 * 1024 * 1024
-_proxy_cache = OrderedDict()
-_proxy_cache_lock = asyncio.Lock()
+PROXY_MAX_CONCURRENT = 6
 
 
 def get_db():
@@ -162,28 +163,42 @@ async def _fetch_proxy_image(url, referer):
     raise HTTPException(status_code=502, detail="Too many proxy redirects")
 
 
+class _ImageCache:
+    def __init__(self):
+        self.entries = OrderedDict()
+        self.size = 0
+        self.slots = asyncio.Semaphore(PROXY_MAX_CONCURRENT)
+        self.locks = WeakValueDictionary()
+
+    async def get(self, url, referer):
+        key = (url, referer or "")
+        # Concurrent requests for one thumbnail share a fetch. The lock lives
+        # only while a request holds or waits on it, including on failure.
+        lock = self.locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            cached = self.entries.pop(key, None)
+            if cached:
+                if time.monotonic() - cached[0] < PROXY_CACHE_TTL_SECONDS:
+                    self.entries[key] = cached
+                    return cached[1], cached[2]
+                self.size -= len(cached[1])
+
+            async with self.slots:
+                content, content_type = await _fetch_proxy_image(url, referer)
+            self.entries[key] = (time.monotonic(), content, content_type)
+            self.size += len(content)
+            while len(self.entries) > PROXY_CACHE_MAX_ITEMS or self.size > PROXY_CACHE_MAX_BYTES:
+                _, (_, evicted, _) = self.entries.popitem(last=False)
+                self.size -= len(evicted)
+            return content, content_type
+
+
+_proxy_cache = _ImageCache()
+
+
 @router.get("/proxy")
 async def proxy_image(url: str, referer: Optional[str] = None):
-    cache_key = (url, referer or "")
-    now = time.monotonic()
-    async with _proxy_cache_lock:
-        cached = _proxy_cache.get(cache_key)
-        if cached and now - cached[0] < PROXY_CACHE_TTL_SECONDS:
-            _proxy_cache.move_to_end(cache_key)
-            return Response(
-                content=cached[1],
-                media_type=cached[2],
-                headers={"Cache-Control": "public, max-age=3600"},
-            )
-        if cached:
-            _proxy_cache.pop(cache_key, None)
-
-    content, content_type = await _fetch_proxy_image(url, referer)
-    async with _proxy_cache_lock:
-        _proxy_cache[cache_key] = (now, content, content_type)
-        _proxy_cache.move_to_end(cache_key)
-        while len(_proxy_cache) > PROXY_CACHE_MAX_ITEMS:
-            _proxy_cache.popitem(last=False)
+    content, content_type = await _proxy_cache.get(url, referer)
     return Response(
         content=content,
         media_type=content_type,
@@ -208,6 +223,16 @@ class DownloadResponse(BaseModel):
     priority: bool = False
 
 
+class DownloadSyncRequest(BaseModel):
+    versions: Dict[str, Optional[datetime.datetime]] = Field(default_factory=dict, max_length=250)
+    priority_id: Optional[str] = None
+
+
+class DownloadSyncResponse(BaseModel):
+    ids: List[str]
+    changed: List[DownloadResponse]
+
+
 @router.post("/downloads", response_model=DownloadResponse)
 def add_download(req: DownloadRequest, db: Session = Depends(get_db)):
     task_id = str(uuid.uuid4())
@@ -226,6 +251,14 @@ def add_download(req: DownloadRequest, db: Session = Depends(get_db)):
     return _serialize_task(new_task)
 
 
+def _ordered_downloads(db, active_only=False):
+    query = db.query(DownloadTask).filter(DownloadTask.status != "deleted")
+    if active_only:
+        query = query.filter(DownloadTask.status.in_(ACTIVE_STATUSES))
+    active_rank = case((DownloadTask.status.in_(ACTIVE_STATUSES), 0), else_=1)
+    return query.order_by(active_rank, DownloadTask.created_at.desc(), DownloadTask.id)
+
+
 @router.get("/downloads", response_model=List[DownloadResponse])
 def get_downloads(
     limit: int = Query(250, ge=1, le=1000),
@@ -233,17 +266,40 @@ def get_downloads(
     active_only: bool = False,
     db: Session = Depends(get_db),
 ):
-    query = db.query(DownloadTask).filter(DownloadTask.status != "deleted")
-    if active_only:
-        query = query.filter(DownloadTask.status.in_(ACTIVE_STATUSES))
-    active_rank = case((DownloadTask.status.in_(ACTIVE_STATUSES), 0), else_=1)
-    tasks = (
-        query.order_by(active_rank, DownloadTask.created_at.desc())
-        .offset(offset)
-        .limit(limit)
+    tasks = _ordered_downloads(db, active_only).offset(offset).limit(limit).all()
+    return [_serialize_task(task) for task in tasks]
+
+
+@router.post("/downloads/sync", response_model=DownloadSyncResponse)
+def sync_downloads(req: DownloadSyncRequest, db: Session = Depends(get_db)):
+    """Return dashboard order and only load chapter details for changed rows."""
+    rows = (
+        _ordered_downloads(db)
+        .with_entities(DownloadTask.id, DownloadTask.updated_at)
+        .limit(250)
         .all()
     )
-    return [_serialize_task(task) for task in tasks]
+    # Priority is in memory, so it can change without a database write.
+    priority_id = DownloadManager.get_instance().priority_task_id
+    changed_ids = [
+        task_id
+        for task_id, updated_at in rows
+        if updated_at is None
+        or req.versions.get(task_id) != updated_at
+        or (task_id == priority_id) != (task_id == req.priority_id)
+    ]
+    changed = []
+    if changed_ids:
+        tasks = db.query(DownloadTask).filter(
+            DownloadTask.id.in_(changed_ids), DownloadTask.status != "deleted"
+        ).all()
+        changed = [_serialize_task(task) for task in tasks]
+    # A task may have been removed between the two queries.
+    removed = set(changed_ids) - {task["id"] for task in changed}
+    return {
+        "ids": [task_id for task_id, _ in rows if task_id not in removed],
+        "changed": changed,
+    }
 
 
 @router.post("/downloads/{task_id}/pause")

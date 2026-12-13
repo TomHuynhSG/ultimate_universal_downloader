@@ -9,11 +9,18 @@ from unittest.mock import patch
 
 from backend.api.router import (
     OpenDownloadDirectoryRequest,
+    _ImageCache,
     _remove_tree_with_retries,
     open_download_directory,
 )
 from backend.core.config import DEFAULT_SETTINGS
-from backend.core.downloader import DownloadManager, _assign_unique_filenames
+from backend.core.downloader import (
+    DownloadManager,
+    _assign_unique_filenames,
+    _buffered_output,
+    _hls_progress_hook,
+    _prepare_destination,
+)
 from backend.core.limits import ResizableLimiter
 from backend.core.media import MediaProcessor
 from backend.core.paths import (
@@ -22,6 +29,7 @@ from backend.core.paths import (
     sanitize_component,
     unique_filename,
 )
+from backend.plugins.base import SourceUnavailable
 from backend.plugins.manager import PluginManager
 from backend.plugins.utils import bounded_map, resize_runtime_extraction_limit
 from plugins.hitomi import HitomiExtractor
@@ -274,6 +282,45 @@ class SettingsTests(unittest.TestCase):
 
             self.assertFalse(target.exists())
             self.assertEqual(calls, 2)
+
+
+class ImageCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_thumbnail_fetches_are_shared_and_bounded(self):
+        active = peak = 0
+
+        async def fetch(url, referer):
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            await asyncio.sleep(0)
+            active -= 1
+            return url.encode(), "image/jpeg"
+
+        with patch("backend.api.router.PROXY_MAX_CONCURRENT", 2), patch(
+            "backend.api.router._fetch_proxy_image", side_effect=fetch
+        ) as remote:
+            cache = _ImageCache()
+            urls = ["a", "a", "b", "c", "d", "a"]
+            results = await asyncio.gather(*(cache.get(url, None) for url in urls))
+            self.assertEqual([data.decode() for data, _ in results], urls)
+            self.assertEqual(remote.await_count, 4)
+            self.assertEqual(peak, 2)
+
+    async def test_thumbnail_eviction_respects_size_recency_and_referer(self):
+        with patch("backend.api.router.PROXY_CACHE_MAX_BYTES", 6), patch(
+            "backend.api.router._fetch_proxy_image", return_value=(b"abc", "image/jpeg")
+        ) as remote:
+            cache = _ImageCache()
+            await cache.get("a", "first")
+            await cache.get("a", "second")
+            await cache.get("a", "first")
+            await cache.get("b", None)
+            self.assertEqual(remote.await_count, 3)
+            self.assertEqual(list(cache.entries), [("a", "first"), ("b", "")])
+            with patch("backend.api.router.PROXY_CACHE_TTL_SECONDS", 0):
+                await cache.get("a", "first")
+            self.assertEqual(remote.await_count, 4)
+            self.assertEqual(cache.size, 6)
 
 
 class PluginManagerTests(unittest.TestCase):
@@ -554,6 +601,35 @@ class HlsFragmentTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(options["concurrent_fragment_downloads"], 1)
 
+    async def test_hls_hook_reports_fragments_and_separate_audio_on_event_loop(self):
+        updates = []
+
+        def report(received, expected):
+            updates.append((received, round(received * 100 / expected)))
+
+        hook = _hls_progress_hook(report)
+        video = {"format_id": "video", "acodec": "none"}
+        audio = {"format_id": "audio", "vcodec": "none"}
+        with patch("backend.core.downloader.PROGRESS_INTERVAL_SECONDS", 0):
+            for status, track, size, part in (
+                ("downloading", video, 500, 2),
+                ("finished", video, 1000, 4),
+                ("downloading", audio, 100, 2),
+                ("finished", audio, 200, 4),
+            ):
+                await asyncio.to_thread(hook, {
+                    "status": status, "info_dict": track, "downloaded_bytes": size,
+                    "fragment_count": 4, "fragment_index": part,
+                })
+        self.assertEqual(updates, [(500, 25), (1000, 50), (1100, 75), (1200, 99)])
+
+    async def test_hls_reports_estimated_bytes_without_fragment_count(self):
+        updates = []
+        hook = _hls_progress_hook(lambda *args: updates.append(args))
+        hook({"status": "downloading", "downloaded_bytes": 100, "total_bytes_estimate": 500})
+        await asyncio.sleep(0)
+        self.assertEqual(updates, [(100, 500)])
+
     async def test_hls_item_uses_the_per_host_limit_for_fragments(self):
         manager = DownloadManager.__new__(DownloadManager)
         manager.host_limit = 6
@@ -599,6 +675,33 @@ class HlsFragmentTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_buffered_writes_batch_chunks_and_flush_tail_on_failure(self):
+        with patch("backend.core.downloader.WRITE_BUFFER_BYTES", 6), patch(
+            "backend.core.downloader.aiofiles.open"
+        ) as open_file:
+            handle = open_file.return_value.__aenter__.return_value
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                async with _buffered_output("example.part", "wb") as write:
+                    for chunk in (b"ab", b"cd", b"ef", b"g", b"h"):
+                        await write(chunk)
+                    raise RuntimeError("interrupted")
+            self.assertEqual([call.args[0] for call in handle.write.await_args_list], [b"abcdef", b"gh"])
+
+    def test_prepare_destination_checks_containment_and_skips_existing_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(ValueError):
+                _prepare_destination(root, "..", "file.jpg", False)
+            with self.assertRaises(ValueError):
+                _prepare_destination(root, "album", "../file.jpg", False)
+            target, partial, size = _prepare_destination(root, "album", "file.jpg", False)
+            self.assertEqual(size, 0)
+            partial.write_bytes(b"stale")
+            _prepare_destination(root, "album", "file.jpg", False)
+            self.assertFalse(partial.exists())
+            target.write_bytes(b"existing")
+            self.assertEqual(_prepare_destination(root, "album", "file.jpg", False)[2], 8)
+
     async def test_resizable_limiter_drains_and_wakes_waiters(self):
         limiter = ResizableLimiter(2)
         await limiter.acquire()
@@ -1257,9 +1360,12 @@ class AutoRetryTests(unittest.IsolatedAsyncioTestCase):
 
         manager._download_item = fake_download_item
 
+        self.updates = []
+
         def fake_update(task_id, **fields):
             if task_id != self.task_id:
                 return None
+            self.updates.append(fields)
             self.row.update(fields)
             return self.row["status"]
 
@@ -1308,6 +1414,19 @@ class AutoRetryTests(unittest.IsolatedAsyncioTestCase):
     def details(self):
         return json.loads(self.row["details"])
 
+    async def test_unavailable_source_finishes_without_retry_or_output_directory(self):
+        with patch.object(AutoRetryExtractor, "extract", side_effect=SourceUnavailable(
+            "No sources available. Try again later."
+        )) as extract:
+            await self.run_to_completion()
+        extract.assert_awaited_once()
+        self.assertEqual(self.row["status"], "failed")
+        self.assertEqual(self.row["title"], AutoRetryExtractor.title)
+        self.assertEqual(self.details()["_meta"]["phase"], "unavailable")
+        self.assertIn("Try again later", self.details()["_meta"]["message"])
+        self.assertEqual(self.details()["_auto_retries"], 0)
+        self.assertFalse(list(self.root.iterdir()))
+
     async def test_task_with_failed_items_is_retried_and_can_recover(self):
         self.second_item_results = ["failed", "success"]
 
@@ -1355,11 +1474,37 @@ class AutoRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.row["status"], "completed")
 
     async def test_clean_task_is_not_retried(self):
-        await self.run_to_completion()
+        # A short task should finalize without waiting for a progress tick or
+        # writing a redundant intermediate snapshot.
+        with patch("backend.core.downloader.PROGRESS_INTERVAL_SECONDS", 60):
+            await self.run_to_completion()
 
         self.assertEqual(self.calls, ["extract"])
+        self.assertEqual(
+            [update.get("status") for update in self.updates],
+            ["extracting", "downloading", "completed"],
+        )
         self.assertEqual(self.row["status"], "completed")
         self.assertEqual(self.details()["_auto_retries"], 0)
+
+    async def test_stopping_task_joins_item_workers(self):
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def blocking_item(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        self.manager._download_item = blocking_item
+        self.manager._enqueue_item((self.task_id, self.url))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await self.manager.stop()
+        self.assertTrue(stopped.is_set())
+        self.assertNotIn(self.task_id, self.manager.task_item_limiters)
+
 
 if __name__ == "__main__":
     unittest.main()

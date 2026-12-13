@@ -20,6 +20,7 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react'
+import { downloadVersions, mergeDownloads } from './downloadSync.js'
 import './index.css'
 
 
@@ -144,6 +145,7 @@ const TaskCard = memo(function TaskCard({
     [chapters],
   )
   const visibleChapters = chapters.slice(0, 60)
+  const unavailable = task.status === 'failed' && meta.phase === 'unavailable'
 
   let borderColor = 'rgba(255,255,255,0.05)'
   if (task.status === 'completed') borderColor = 'rgba(16,185,129,0.6)'
@@ -178,9 +180,13 @@ const TaskCard = memo(function TaskCard({
             </p>
           )}
 
-          <div style={{ height: '6px', marginTop: '12px', background: 'rgba(255,255,255,0.1)', borderRadius: '99px', overflow: 'hidden' }}>
-            <div style={{ width: `${task.progress}%`, height: '100%', background: 'var(--accent-primary)', transition: 'width .25s ease' }} />
-          </div>
+          {unavailable ? (
+            <p style={{ color: '#fca5a5', marginTop: '8px', fontSize: '0.85rem' }}>{meta.message}</p>
+          ) : (
+            <div style={{ height: '6px', marginTop: '12px', background: 'rgba(255,255,255,0.1)', borderRadius: '99px', overflow: 'hidden' }}>
+              <div style={{ width: `${task.progress}%`, height: '100%', background: 'var(--accent-primary)', transition: 'width .25s ease' }} />
+            </div>
+          )}
 
           {visibleChapters.length > 0 && (
             <div style={{ marginTop: '14px', maxHeight: '150px', overflowY: 'auto', display: 'grid', gap: '9px' }}>
@@ -211,9 +217,9 @@ const TaskCard = memo(function TaskCard({
         </div>
 
         <aside style={{ flexShrink: 0, textAlign: 'right' }}>
-          <strong>{task.progress}%</strong>
+          {!unavailable && <strong>{task.progress}%</strong>}
           <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-            {task.status}
+            {unavailable ? 'Source unavailable' : task.status}
             {task.priority && <span style={{ color: '#f59e0b', marginLeft: '6px' }}><Zap size={12} /> priority</span>}
           </p>
           {totals.total > 0 && <p><Image size={13} /> {totals.done} / {totals.total}</p>}
@@ -276,12 +282,9 @@ function App() {
   const [draftSettings, setDraftSettings] = useState(null)
   const [toast, setToast] = useState(null)
   const downloadsRef = useRef(downloads)
-  const payloadRef = useRef('')
   const scaleSaveTimer = useRef(null)
   const toastTimer = useRef(null)
   const toastSequence = useRef(0)
-
-  useEffect(() => { downloadsRef.current = downloads }, [downloads])
 
   const loadSettings = useCallback(async () => {
     const response = await apiFetch('/settings')
@@ -301,30 +304,41 @@ function App() {
     let controller
     const poll = async () => {
       controller = new AbortController()
-      let delay = document.hidden ? 5000 : 3000
+      let delay = 3000
       try {
-        const response = await fetch(`${API_ROOT}/downloads?limit=250`, { signal: controller.signal })
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const text = await response.text()
-        if (text !== payloadRef.current) {
-          payloadRef.current = text
-          const data = JSON.parse(text)
+        const previous = downloadsRef.current
+        const response = await apiFetch('/downloads/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(downloadVersions(previous)),
+          signal: controller.signal,
+        })
+        const data = mergeDownloads(previous, await response.json())
+        if (stopped) return
+        if (data !== previous) {
+          downloadsRef.current = data
           setDownloads(data)
-          delay = data.some((task) => ACTIVE_STATUSES.has(task.status)) ? 750 : 3000
-        } else if (downloadsRef.current.some((task) => ACTIVE_STATUSES.has(task.status))) {
-          delay = 750
         }
+        if (data.some((task) => ACTIVE_STATUSES.has(task.status))) delay = 750
         setConnection('Connected')
       } catch (error) {
-        if (error.name !== 'AbortError') setConnection('Disconnected')
-        delay = 3000
+        if (!stopped && error.name !== 'AbortError') setConnection('Disconnected')
       } finally {
-        if (!stopped) timer = window.setTimeout(poll, delay)
+        controller = null
+        if (!stopped) timer = window.setTimeout(poll, document.hidden ? 5000 : delay)
       }
     }
+    const onVisibilityChange = () => {
+      if (!document.hidden && !controller) {
+        window.clearTimeout(timer)
+        poll()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
     poll()
     return () => {
       stopped = true
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       window.clearTimeout(timer)
       controller?.abort()
     }

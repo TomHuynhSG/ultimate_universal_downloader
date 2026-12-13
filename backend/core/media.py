@@ -66,7 +66,9 @@ class MediaProcessor:
             raise RuntimeError("FFmpeg produced an empty GIF")
 
     @staticmethod
-    def download_video(url, output_path, headers=None, fragment_concurrency=1):
+    def download_video(
+        url, output_path, headers=None, fragment_concurrency=1, *, height=None, progress_hook=None
+    ):
         # An HLS replay arrives as thousands of small fragments fetched one
         # round-trip at a time, so the transfer is latency-bound rather than
         # bandwidth-bound: yt-dlp's default of one fragment at a time leaves
@@ -82,6 +84,14 @@ class MediaProcessor:
             "overwrites": True,
             "concurrent_fragment_downloads": max(1, int(fragment_concurrency)),
         }
+        if height is not None:
+            # Keep separate audio renditions and let the task retry a different
+            # source if a fragment is missing or this quality disappears.
+            height = int(height)
+            options["format"] = f"bestvideo[height={height}]+bestaudio/best[height={height}]"
+            options["skip_unavailable_fragments"] = False
+        if progress_hook is not None:
+            options["progress_hooks"] = [progress_hook]
         if headers:
             options["http_headers"] = headers
         with yt_dlp.YoutubeDL(options) as downloader:
