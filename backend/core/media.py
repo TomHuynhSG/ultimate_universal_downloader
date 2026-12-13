@@ -1,6 +1,8 @@
+import gc
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import yt_dlp
@@ -90,9 +92,38 @@ class MediaProcessor:
             height = int(height)
             options["format"] = f"bestvideo[height={height}]+bestaudio/best[height={height}]"
             options["skip_unavailable_fragments"] = False
+            options.update(socket_timeout=12, retries=2, fragment_retries=2)
         if progress_hook is not None:
             options["progress_hooks"] = [progress_hook]
         if headers:
             options["http_headers"] = headers
+        if height is None:
+            with yt_dlp.YoutubeDL(options) as downloader:
+                downloader.download([url])
+            return
+
+        # yt-dlp also creates .ytdl and per-fragment files next to the output.
+        # Isolate the entire set so a different mirror never resumes those bytes.
+        with tempfile.TemporaryDirectory(prefix=".uud-", dir=Path(output_path).parent) as work:
+            staged = Path(work) / "video.mp4"
+            options["outtmpl"] = str(staged)
+            code = _download_staged(options, url)
+            if code or not staged.is_file() or staged.stat().st_size == 0:
+                raise RuntimeError("HLS download did not produce a complete video")
+            os.replace(staged, output_path)
+
+
+def _download_staged(options, url):
+    downloader = None
+    try:
         with yt_dlp.YoutubeDL(options) as downloader:
-            downloader.download([url])
+            return downloader.download([url])
+    except Exception as exc:
+        if os.name != "nt":
+            raise
+        # A worker interrupted by a progress hook can leave open fragments
+        # in traceback cycles. Windows requires them closed before cleanup.
+        error = exc.with_traceback(None)
+    del downloader
+    gc.collect()
+    raise error

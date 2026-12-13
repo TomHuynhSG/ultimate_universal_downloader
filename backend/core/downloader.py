@@ -29,6 +29,7 @@ from backend.core.paths import (
     task_output_path,
     unique_filename,
 )
+from backend.core.streams import open_stream
 from backend.database.models import DownloadTask, SessionLocal
 from backend.plugins.base import SourceUnavailable
 from backend.plugins.manager import PluginManager
@@ -63,6 +64,35 @@ LOW_SPEED_BYTES_PER_SECOND = 16 * 1024
 MAX_FREE_RECONNECTS = 10
 WRITE_BUFFER_BYTES = 256 * 1024
 PROGRESS_INTERVAL_SECONDS = 0.5
+MIRROR_SPEED_WINDOW = 30
+MIRROR_MIN_RATE = 64 * 1024
+
+
+class SlowMirror(RuntimeError):
+    """The current source is slow and another verified source is available."""
+
+
+class MirrorWatch:
+    """Track sustained transfer speed independently of the dashboard refresh rate."""
+
+    def __init__(self):
+        self.started = None
+        self.start_bytes = 0
+        self.slow = False
+
+    def check(self, received, fraction, now):
+        if self.slow:
+            raise SlowMirror("Switching away from a slow source")
+        if self.started is None:
+            self.started, self.start_bytes = now, received
+            return
+        elapsed = now - self.started
+        if elapsed >= MIRROR_SPEED_WINDOW:
+            rate = (received - self.start_bytes) / elapsed
+            self.started, self.start_bytes = now, received
+            if rate < MIRROR_MIN_RATE and fraction < 0.9:
+                self.slow = True
+                raise SlowMirror(f"{rate / 1024:.1f} KiB/s over {elapsed:.0f}s")
 
 
 class StalledTransfer(RuntimeError):
@@ -75,32 +105,6 @@ class StalledTransfer(RuntimeError):
 
 class TransferInterrupted(RuntimeError):
     """The owning task was paused or cancelled while a transfer was in flight."""
-
-
-def _abort_stream(response):
-    """Tear down a curl_cffi stream without waiting for its transfer to end.
-
-    Leaving `session.stream()` awaits the background transfer task, which on a
-    silent connection only returns once curl gives up on it. Cancelling that
-    task and detaching it releases the handle immediately instead.
-    """
-    quit_now = getattr(response, "quit_now", None)
-    if quit_now is not None:
-        quit_now.set()
-    stream_task = getattr(response, "astream_task", None)
-    if stream_task is not None and not stream_task.done():
-        response.astream_task = None
-        stream_task.cancel()
-
-
-@asynccontextmanager
-async def _open_stream(session, *args, **kwargs):
-    """`session.stream()` that never waits on a transfer abandoned mid-body."""
-    async with session.stream(*args, **kwargs) as response:
-        try:
-            yield response
-        finally:
-            _abort_stream(response)
 
 
 async def _watched_chunks(
@@ -162,7 +166,7 @@ def _utcnow():
     return datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
 
 
-def _hls_progress_hook(report):
+def _hls_progress_hook(report, watch=None):
     """Forward yt-dlp worker updates to the same byte reporter as direct files."""
     loop = asyncio.get_running_loop()
     lock = threading.Lock()
@@ -177,6 +181,8 @@ def _hls_progress_hook(report):
             return
         with lock:
             now = time.monotonic()
+            if watch and watch.slow:
+                raise SlowMirror("Switching away from a slow source")
             if status != "finished" and now < next_report:
                 return
             next_report = now + PROGRESS_INTERVAL_SECONDS / 2
@@ -201,7 +207,9 @@ def _hls_progress_hook(report):
             # Reserve 100% for successful postprocessing and atomic rename.
             progress = min(0.99, sum(part for _, part in tracks.values()) / track_count)
             expected = downloaded / progress if progress else None
-            if not loop.is_closed():
+            if watch and status == "downloading":
+                watch.check(downloaded, progress, now)
+            if report and not loop.is_closed():
                 loop.call_soon_threadsafe(report, downloaded, expected)
 
     return hook
@@ -1206,6 +1214,45 @@ class DownloadManager:
             await logger.close()
 
     async def _download_item(
+        self, session, task_id, task_url, output_path, index, item, logger, on_progress=None
+    ):
+        if not isinstance(item, dict) or "alternatives" not in item:
+            return await self._download_single(
+                session, task_id, task_url, output_path, index, item, logger, on_progress
+            )
+
+        # Each source can use a different encode or segment layout. Keep the
+        # destination fixed but never reuse the previous source's partial data.
+        mirrors = [item, *item["alternatives"]]
+        for mirror in mirrors:
+            if "sample_bps" not in mirror:
+                continue
+            rate = mirror.get("sample_bps")
+            speed = f"{rate / 1024:.1f} KiB/s" if rate else "unmeasured"
+            logger.log(f"Sample: {mirror['source']} {mirror['height']}p, {speed}")
+        for position, mirror in enumerate(mirrors):
+            if self.is_task_cancelled(task_id):
+                return "cancelled", 0
+            candidate = {
+                **mirror, "filename": item["filename"], "long_filename": item.get("long_filename"),
+            }
+            has_backup = position + 1 < len(mirrors)
+            logger.log(f"Trying {mirror['source']} at {mirror['height']}p.")
+            if position and on_progress:
+                on_progress(0, None)
+            try:
+                result = await self._download_single(
+                    session, task_id, task_url, output_path, index, candidate, logger,
+                    on_progress, has_backup=has_backup,
+                )
+            except SlowMirror as exc:
+                logger.log(f"WARN: {mirror['source']} too slow ({exc}).")
+                result = "failed", 0
+            if result[0] != "failed" or not has_backup:
+                return result
+            logger.log(f"Switching to {mirrors[position + 1]['source']} from the beginning.")
+
+    async def _download_single(
         self,
         session,
         task_id,
@@ -1215,6 +1262,8 @@ class DownloadManager:
         item,
         logger,
         on_progress=None,
+        *,
+        has_backup=False,
     ):
         await self.wait_until_runnable(task_id)
         if self.is_task_cancelled(task_id):
@@ -1262,8 +1311,9 @@ class DownloadManager:
                     options = {}
                     if isinstance(item, dict) and item.get("height"):
                         options["height"] = item["height"]
-                    if on_progress is not None:
-                        options["progress_hook"] = _hls_progress_hook(on_progress)
+                    if on_progress is not None or has_backup:
+                        watch = MirrorWatch() if has_backup else None
+                        options["progress_hook"] = _hls_progress_hook(on_progress, watch)
                     async with self.download_slot(image_url):
                         await asyncio.to_thread(
                             MediaProcessor.download_video,
@@ -1288,7 +1338,7 @@ class DownloadManager:
                     request_headers["Range"] = f"bytes={resume_from}-"
 
                 async with self.download_slot(image_url):
-                    async with _open_stream(
+                    async with open_stream(
                         session,
                         "GET",
                         image_url,
@@ -1348,8 +1398,8 @@ class DownloadManager:
                             async for chunk in _watched_chunks(
                                 response,
                                 self.stall_timeout,
-                                self.low_speed_window,
-                                self.low_speed_rate,
+                                MIRROR_SPEED_WINDOW if has_backup else self.low_speed_window,
+                                MIRROR_MIN_RATE if has_backup else self.low_speed_rate,
                                 interrupted=lambda: self.is_task_paused(task_id)
                                 or self.is_task_cancelled(task_id)
                                 or self.is_chapter_cancelled(task_id, folder_name),
@@ -1456,6 +1506,9 @@ class DownloadManager:
                     await self.wait_until_runnable(task_id)
                 continue
             except StalledTransfer as exc:
+                if has_backup:
+                    await asyncio.to_thread(part_path.unlink, missing_ok=True)
+                    raise SlowMirror(str(exc)) from exc
                 if exc.received and free_reconnects < MAX_FREE_RECONNECTS:
                     free_reconnects += 1
                     logger.log(
@@ -1466,7 +1519,13 @@ class DownloadManager:
                 attempt = await self._handle_failed_attempt(
                     exc, attempt, is_hls, part_path, filename, image_url, logger
                 )
+            except SlowMirror:
+                raise
             except Exception as exc:
+                if is_hls and has_backup:
+                    # yt-dlp has already retried individual requests/fragments.
+                    logger.log(f"WARN: HLS source failed ({type(exc).__name__}).")
+                    return "failed", 0
                 attempt = await self._handle_failed_attempt(
                     exc, attempt, is_hls, part_path, filename, image_url, logger
                 )

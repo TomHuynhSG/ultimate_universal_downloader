@@ -1,4 +1,4 @@
-"""Select a public SexTB movie by resolution, then by preferred mirror."""
+"""Select a public SexTB movie by resolution, sampled speed and mirror preference."""
 
 import asyncio
 import ipaddress
@@ -16,16 +16,25 @@ from playwright.async_api import (
 
 from backend.core.config import get_settings
 from backend.core.paths import MAX_MOVIE_FILENAME_LENGTH, sanitize_component, sanitize_filename
+from backend.core.streams import open_stream
 from backend.plugins.base import BaseExtractor, SourceUnavailable
 
 
 EPISODES = ".episode-list .episode[data-id], .e-servers .episode[data-id]"
 MAX_PLAYLIST_BYTES = 512 * 1024
+SAMPLE_BYTES = 128 * 1024
+SAMPLE_SECONDS = 5
+COMPARABLE_RATE = 0.8
 PLAY_GRACE_SECONDS = 1.5
 SOURCE_ORDER = {"SW": 0, "FL": 1, "ST": 2, "DD": 3}
+PRIMARY_SOURCES = {"SW", "FL"}
 EDITION_LABELS = re.compile(
     r"\[\s*(?:Reducing\s+Mosaic|English\s+Subtitle|Uncensored\s+L\*\*ked)\s*\]", re.I
 )
+
+
+class _NoPlayableSource(SourceUnavailable):
+    """The player loaded, but none of the listed mirrors returned a stream."""
 
 
 def _movie_slug(url):
@@ -145,16 +154,105 @@ def _quality_key(height):
     return height == 720, height
 
 
-def _playlist_height(text):
+def _playlist_variant(text):
     if not text.lstrip("\ufeff \r\n").startswith("#EXTM3U"):
-        return None
-    heights = []
-    for line in text.splitlines():
+        return None, None
+    variants = []
+    height = None
+    for line in map(str.strip, text.splitlines()):
         if line.startswith("#EXT-X-STREAM-INF:"):
             match = re.search(r"\bRESOLUTION=\d+x(\d{1,4})(?:,|\s|$)", line, re.I)
-            if match and 0 < int(match[1]) <= 1080:
-                heights.append(int(match[1]))
-    return max(heights, key=_quality_key, default=None)
+            height = int(match[1]) if match else None
+        elif height and line and not line.startswith("#"):
+            if height <= 1080:
+                variants.append((height, line))
+            height = None
+    return max(variants, key=lambda pair: _quality_key(pair[0]), default=(None, None))
+
+
+async def _playlist(session, url, referer, timeout):
+    async with open_stream(
+        session, "GET", url, headers={"Referer": referer}, timeout=timeout, allow_redirects=False
+    ) as response:
+        if response.status_code != 200:
+            return ""
+        data = bytearray()
+        async for chunk in response.aiter_content():
+            if len(data) + len(chunk) > MAX_PLAYLIST_BYTES:
+                return ""
+            data.extend(chunk)
+    return data.decode("utf-8-sig", errors="replace")
+
+
+async def _sample_urls(session, item, timeout):
+    if item.get("type") != "hls":
+        return [item["url"]]
+    variant = item.get("_variant_url")
+    if not variant or not await _public_media(variant):
+        return []
+    playlist = await _playlist(session, variant, item["referer"], timeout)
+    if not playlist.startswith("#EXTM3U"):
+        return []
+    # The opening segment can be cached and much faster than the rest.
+    segments = [line for line in map(str.strip, playlist.splitlines()) if line and not line.startswith("#")]
+    if not segments:
+        return []
+    return list(dict.fromkeys(urljoin(variant, line) for line in (segments[0], segments[len(segments) // 2])))
+
+
+async def _sample_rate(session, item, timeout):
+    """Time bounded media prefixes in memory under one transfer deadline."""
+    received = 0
+    loop = asyncio.get_running_loop()
+    try:
+        async with asyncio.timeout(min(timeout, SAMPLE_SECONDS)):
+            urls = await _sample_urls(session, item, timeout)
+        headers = {"Referer": item["referer"], "Range": f"bytes=0-{SAMPLE_BYTES - 1}"}
+        started = loop.time()
+        async with asyncio.timeout(min(timeout, SAMPLE_SECONDS)):
+            for url in urls:
+                if not await _public_media(url):
+                    return None
+                async with open_stream(
+                    session, "GET", url, headers=headers, timeout=timeout, allow_redirects=False
+                ) as response:
+                    content_type = response.headers.get("content-type", "").lower()
+                    if response.status_code not in (200, 206) or content_type.startswith(
+                        ("text/html", "application/json")
+                    ):
+                        return None
+                    remaining = SAMPLE_BYTES
+                    async for chunk in response.aiter_content():
+                        count = min(len(chunk), remaining)
+                        received += count
+                        remaining -= count
+                        if not remaining:
+                            break
+    except Exception:
+        # Some otherwise usable servers reject ranges or cut a sample short.
+        if not received:
+            return None
+    return int(received / max(loop.time() - started, 0.001)) if received else None
+
+
+async def _rank_sources(session, candidates, timeout):
+    """Sample serially so mirrors do not compete for the same connection."""
+    for item in candidates:
+        if len(candidates) > 1:
+            item["sample_bps"] = await _sample_rate(session, item, timeout)
+        item.pop("_variant_url", None)
+    if len(candidates) <= 1:
+        return candidates
+    ranked = []
+    pending = list(candidates)
+    while pending:
+        fastest = max(item["sample_bps"] or 0 for item in pending)
+        selected = next(
+            item for item in pending if (item["sample_bps"] or 0) >= fastest * COMPARABLE_RATE
+        )
+        pending.remove(selected)
+        ranked.append(selected)
+    return ranked
 
 
 async def _probe(session, url, referer, timeout, *, mp4_height=None):
@@ -171,19 +269,9 @@ async def _probe(session, url, referer, timeout, *, mp4_height=None):
             return {**item, "height": mp4_height}
         return None
 
-    async with session.stream(
-        "GET", url, headers=headers, timeout=timeout, allow_redirects=False
-    ) as response:
-        if response.status_code != 200:
-            return None
-        data = bytearray()
-        async for chunk in response.aiter_content():
-            if len(data) + len(chunk) > MAX_PLAYLIST_BYTES:
-                return None
-            data.extend(chunk)
-    height = _playlist_height(data.decode("utf-8", errors="replace"))
+    height, variant = _playlist_variant(await _playlist(session, url, referer, timeout))
     if height:
-        return {**item, "type": "hls", "height": height}
+        return {**item, "type": "hls", "height": height, "_variant_url": urljoin(url, variant)}
     return None
 
 
@@ -285,7 +373,9 @@ class SexTBExtractor(BaseExtractor):
         sources = dict(order[start:] + order[:start])
         if not settings.get("use_playwright", True):
             raise RuntimeError("Enable Playwright fallback in Settings to load the SexTB player.")
-        item = await self._from_player(session, slug, sources, timeout)
+        candidates = await self._from_player(session, slug, sources, timeout)
+        item, *alternatives = await _rank_sources(session, candidates, timeout)
+        item["alternatives"] = alternatives
         item["filename"] = filename
         item["long_filename"] = True
         return [item]
@@ -294,11 +384,30 @@ class SexTBExtractor(BaseExtractor):
         async with async_playwright() as playwright:
             # Use a temporary public browser context. Interactive checks and
             # player controls stay with the user, with no saved profile.
-            browser = await playwright.chromium.launch(headless=False)
+            browser = await playwright.chromium.launch(headless=False, args=["--mute-audio"])
             try:
-                page = await browser.new_page(accept_downloads=False)
-                page.on("popup", lambda popup: popup.close())
-                return await self._select_source(page, session, slug, sources, timeout)
+                async def check_mirrors(mirrors, budget):
+                    page = await browser.new_page(accept_downloads=False)
+                    page.on("popup", lambda popup: popup.close())
+                    try:
+                        return await self._select_source(page, session, slug, mirrors, budget)
+                    finally:
+                        if not page.is_closed():
+                            await page.close()
+
+                try:
+                    return await check_mirrors(sources, timeout)
+                except _NoPlayableSource as first:
+                    # Switching embeds can leave a player unresponsive. Give
+                    # the two most reliable providers one fresh context.
+                    retry = {k: v for k, v in sources.items() if v.upper() in PRIMARY_SOURCES}
+                    if not retry:
+                        raise
+                    try:
+                        return await check_mirrors(retry, min(timeout, 18))
+                    except SourceUnavailable as last:
+                        detail = f"{first.detail}. Fresh player: {last.detail or last}"
+                        raise SourceUnavailable(str(first), detail=detail) from last
             finally:
                 await browser.close()
 
@@ -333,10 +442,14 @@ class SexTBExtractor(BaseExtractor):
 
         await load_player()
         failures = []
-        best = None
+        candidates = []
         for index, (episode, label) in enumerate(sources.items()):
             await self.report_progress(completed=index, total=len(sources), source=label)
-            found = False
+            best = None
+            # Spend less time on nonresponsive backups once 720p is available.
+            budget = timeout
+            if any(c["height"] == 720 for c in candidates):
+                budget = min(timeout, 12 if label.upper() in PRIMARY_SOURCES else 6)
             try:
                 if index and not await page.locator(".e-servers .episode").count():
                     await load_player()
@@ -344,7 +457,7 @@ class SexTBExtractor(BaseExtractor):
                 if not await button.count():
                     failures.append(f"{label} missing")
                     continue
-                async with asyncio.timeout(timeout) as attempt:
+                async with asyncio.timeout(budget) as attempt:
                     previous = None
                     if "active" not in (await button.get_attribute("class") or "").split():
                         previous = await _player_frame(page)
@@ -353,20 +466,17 @@ class SexTBExtractor(BaseExtractor):
                         playlists.clear()
                         await button.click()
                     async for item in _movie_candidates(page, session, playlists, timeout, previous):
-                        if item["height"] == 720:
-                            return item
-                        # Keep the earlier mirror on ties. Give any additional
-                        # renditions a moment to appear before moving on.
-                        if best is None or _quality_key(item["height"]) > _quality_key(best["height"]):
-                            best = item
-                        if not found:
-                            found = True
+                        if best is None:
                             deadline = asyncio.get_running_loop().time() + PLAY_GRACE_SECONDS
                             attempt.reschedule(min(attempt.when(), deadline))
+                        if best is None or _quality_key(item["height"]) > _quality_key(best["height"]):
+                            best = item
+                        if best["height"] == 720:
+                            break
             except TimeoutError:
-                if not found:
+                if not best:
                     reason = "no verified resolution" if playlists else "no playlist or MP4"
-                    failures.append(f"{label} {reason} after {timeout}s")
+                    failures.append(f"{label} {reason} after {budget}s")
             except PlaywrightTimeout:
                 failures.append(f"{label} source button unavailable")
             except PlaywrightError as exc:
@@ -378,9 +488,12 @@ class SexTBExtractor(BaseExtractor):
                 if page.is_closed():
                     raise RuntimeError("SexTB player was closed.") from exc
                 failures.append(f"{label} {type(exc).__name__}")
-        if best:
-            return best
-        raise SourceUnavailable(
+            if best and not any(c["url"] == best["url"] for c in candidates):
+                candidates.append({**best, "source": label})
+        if candidates:
+            height = max((item["height"] for item in candidates), key=_quality_key)
+            return [item for item in candidates if item["height"] == height]
+        raise _NoPlayableSource(
             "None of the listed SexTB sources provided an accessible video at 1080p or below.",
             detail=", ".join(failures),
         )

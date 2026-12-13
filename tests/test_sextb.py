@@ -1,6 +1,8 @@
 import asyncio
+import tempfile
 import unittest
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,10 +15,11 @@ from backend.plugins.base import SourceUnavailable
 from backend.plugins.manager import PluginManager
 from plugins.sextb import (
     SexTBExtractor,
+    _NoPlayableSource,
     _movie_candidates,
     _movie_name,
     _movie_slug,
-    _playlist_height,
+    _playlist_variant,
     _probe,
     _sources,
 )
@@ -49,6 +52,9 @@ MASTER = """#EXTM3U
 
 
 class SexTBTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch("plugins.sextb._sample_rate", return_value=100_000))
+
     def test_routing_movie_codes_and_opaque_slugs(self):
         manager = PluginManager()
         manager.load_plugins()
@@ -95,8 +101,8 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
 
         order = ["SW", "FL", "ST", "DD", "F4"]
         cases = [
-            ({"SW": [1080], "FL": [720], "ST": [720]}, "FL", 720, order[:2]),
-            ({"SW": [480, 720], "FL": [720]}, "SW", 720, order[:1]),
+            ({"SW": [1080], "FL": [720], "ST": [720]}, "FL", 720, order),
+            ({"SW": [480, 720], "FL": [720]}, "SW", 720, order),
             ({"SW": [1080], "DD": [480], "F4": [720]}, "F4", 720, order),
             ({"SW": [480], "ST": [1080], "DD": [1080]}, "ST", 1080, order),
             ({"SW": [360], "FL": [480], "DD": [480]}, "FL", 480, order),
@@ -113,12 +119,13 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(visited, expected_order)
                     self.assertEqual(item["url"], f"https://example.org/{winner}.mp4")
                     self.assertEqual(item["height"], height)
+                    self.assertTrue(all(c["height"] == height for c in item["alternatives"]))
                     self.assertEqual(item["filename"], "test.mp4")
 
     def test_playlist_selects_highest_lower_rendition_and_skips_4k(self):
         lower = MASTER.replace("1280x720", "854x480").replace("1920x1080", "3840x2160")
-        self.assertEqual(_playlist_height(lower), 480)
-        self.assertIsNone(_playlist_height("#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=3840x2160\n4k.m3u8"))
+        self.assertEqual(_playlist_variant(lower), (480, "720.m3u8"))
+        self.assertEqual(_playlist_variant("#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=3840x2160\n4k.m3u8"), (None, None))
 
     async def test_opaque_slug_uses_movie_code_and_returns_one_file(self):
         plugin = SexTBExtractor("https://sextb.net/unh7t5mn")
@@ -126,7 +133,7 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         session.get.return_value = SimpleNamespace(status_code=200, text=PAGE)
         item = {"url": "https://example.org/master.m3u8", "type": "hls", "height": 720}
         with patch("plugins.sextb.get_settings", return_value={"request_timeout_seconds": 10}), patch.object(
-            plugin, "_from_player", return_value=item
+            plugin, "_from_player", return_value=[item]
         ) as player:
             result = await plugin.extract(session)
         player.assert_awaited_once_with(session, "unh7t5mn", {"11": "F4", "12": "SW", "15": "ST"}, 10)
@@ -142,7 +149,7 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         session.get.return_value = SimpleNamespace(status_code=200, text=PAGE)
         settings = {"request_timeout_seconds": 10}
         with patch("plugins.sextb.get_settings", return_value=settings), patch.object(
-            plugin, "_from_player", return_value={"url": "https://example.org/movie.mp4", "height": 480}
+            plugin, "_from_player", return_value=[{"url": "https://example.org/movie.mp4", "height": 480}]
         ) as player:
             items = await plugin.extract(session)
         self.assertEqual(list(player.await_args.args[2].values()), ["ST", "F4", "SW"])
@@ -237,7 +244,7 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
             text=PAGE + f'<meta property="og:title" content="START-333-SUB [English Subtitle] {description}">',
         )
         with patch("plugins.sextb.get_settings", return_value={"request_timeout_seconds": 10}), patch.object(
-            plugin, "_from_player", return_value={"url": "https://example.org/movie.mp4", "height": 720}
+            plugin, "_from_player", return_value=[{"url": "https://example.org/movie.mp4", "height": 720}]
         ):
             result = await plugin.extract(session)
         expected = f"START-333-SUB {description}.mp4"
@@ -261,11 +268,11 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_and_failed_sources_fall_through(self):
         page = MagicMock()
         page.goto = AsyncMock()
-        page.locator.return_value.count = AsyncMock(side_effect=[0, 3])
+        page.locator.return_value.count = AsyncMock(side_effect=[0, 3, 3])
         page.query_selector = AsyncMock(return_value=None)
         button = page.locator.return_value.first
         button.wait_for = AsyncMock()
-        button.count = AsyncMock(side_effect=[0, 1, 1])
+        button.count = AsyncMock(side_effect=[0, 1, 1, 0])
         button.get_attribute = AsyncMock(return_value="episode")
         button.click = AsyncMock()
         plugin = SexTBExtractor("https://sextb.net/test")
@@ -280,9 +287,33 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
             result = await plugin._select_source(
                 page, None, "test", {"1": "F4", "2": "DD", "3": "ST", "4": "SW"}, 10
             )
-        self.assertEqual(result, expected)
+        self.assertEqual(result, [{**expected, "source": "ST"}])
         self.assertEqual(button.click.await_count, 2)
         self.assertEqual(page.goto.await_count, 2)
+
+    async def test_empty_player_retries_primary_sources_once_in_fresh_context(self):
+        plugin = SexTBExtractor("https://sextb.net/test")
+        sources = {"1": "SW", "2": "FL", "3": "F4"}
+        with (
+            patch("plugins.sextb.async_playwright") as playwright,
+            patch.object(plugin, "_select_source") as select,
+        ):
+            browser = MagicMock()
+            playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=browser)
+            pages = [MagicMock(), MagicMock()]
+            for page in pages:
+                page.is_closed.return_value = False
+                page.close = AsyncMock()
+            browser.new_page = AsyncMock(side_effect=pages)
+            browser.close = AsyncMock()
+            select.side_effect = [_NoPlayableSource("empty", detail="timeout"), [{"source": "SW"}]]
+            result = await plugin._from_player(None, "test", sources, 30)
+        self.assertEqual(result, [{"source": "SW"}])
+        self.assertEqual(select.await_args_list[0].args, (pages[0], None, "test", sources, 30))
+        self.assertEqual(select.await_args_list[1].args, (pages[1], None, "test", {"1": "SW", "2": "FL"}, 18))
+        for page in pages:
+            page.close.assert_awaited_once()
+        browser.close.assert_awaited_once()
 
     async def test_playlist_arriving_during_covered_play_click_is_used(self):
         old_frame = MagicMock()
@@ -332,8 +363,9 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item["url"], url)
         self.assertEqual(item["height"], 720)
         self.assertEqual(item["type"], "hls")
-        self.assertEqual(_playlist_height(MASTER.replace("1280x720", "854x480")), 1080)
-        self.assertIsNone(_playlist_height("<html>720p</html>"))
+        self.assertEqual(item["_variant_url"], "https://example.org/720.m3u8")
+        self.assertEqual(_playlist_variant(MASTER.replace("1280x720", "854x480")), (1080, "1080.m3u8"))
+        self.assertEqual(_playlist_variant("<html>720p</html>"), (None, None))
         for url in ("file:///movie", "http://127.0.0.1/a", "http://user@host/a"):
             self.assertIsNone(await _probe(None, url, "https://example.org/player", 10))
 
@@ -355,10 +387,18 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
             )
 
     def test_master_download_selects_exact_height_with_audio(self):
-        with patch("backend.core.media.yt_dlp.YoutubeDL") as downloader:
-            MediaProcessor.download_video("https://example.org/master.m3u8", "out.mp4", height=720)
+        with tempfile.TemporaryDirectory() as folder, patch("backend.core.media.yt_dlp.YoutubeDL") as downloader:
+            def download(urls):
+                Path(downloader.call_args.args[0]["outtmpl"]).write_bytes(b"video")
+                return 0
+
+            downloader.return_value.__enter__.return_value.download.side_effect = download
+            output = Path(folder) / "out.mp4"
+            MediaProcessor.download_video("https://example.org/master.m3u8", output, height=720)
+            self.assertEqual(output.read_bytes(), b"video")
         self.assertEqual(
             downloader.call_args.args[0]["format"],
             "bestvideo[height=720]+bestaudio/best[height=720]",
         )
         self.assertFalse(downloader.call_args.args[0]["skip_unavailable_fragments"])
+        self.assertEqual(downloader.call_args.args[0]["fragment_retries"], 2)
