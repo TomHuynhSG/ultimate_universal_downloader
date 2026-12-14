@@ -3,7 +3,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from fastapi import HTTPException
 from sqlalchemy import create_engine
@@ -120,6 +120,52 @@ class MovieDeletionTests(unittest.IsolatedAsyncioTestCase):
             ytdlp.assert_called_once()
         self.assertIsNone(self.db.get(DownloadTask, "movie"))
         self.assertEqual(list(self.folder.iterdir()), [self.existing])
+
+    async def test_pause_preserves_hls_journal_and_releases_slots_until_resume(self):
+        loop = asyncio.get_running_loop()
+        paths = []
+        paused = asyncio.Event()
+        self.manager.wait_until_runnable = lambda task_id: self.manager.task_events[task_id].wait()
+
+        def download(urls):
+            options = ytdlp.call_args.args[0]
+            path = Path(options["outtmpl"])
+            paths.append(path)
+            journal = path.with_suffix(".ytdl")
+            if len(paths) == 1:
+                journal.write_bytes(b"fragment journal")
+                ready = threading.Event()
+                loop.call_soon_threadsafe(self.manager._set_task_paused, "movie", True)
+                loop.call_soon_threadsafe(paused.set)
+                loop.call_soon_threadsafe(ready.set)
+                ready.wait(1)
+                options["progress_hooks"][0]({"status": "downloading", "downloaded_bytes": 4})
+                self.fail("Paused transfer continued")
+            self.assertEqual(journal.read_bytes(), b"fragment journal")
+            path.write_bytes(b"complete")
+            return 0
+
+        with patch("backend.core.media.yt_dlp.YoutubeDL") as ytdlp:
+            def new_downloader(options):
+                instance = MagicMock()
+                instance.__enter__.return_value.download.side_effect = download
+                return instance
+
+            ytdlp.side_effect = new_downloader
+            task = self.start_movie()
+            try:
+                async with asyncio.timeout(2):
+                    await paused.wait()
+                    while self.manager.global_item_semaphore.active:
+                        await asyncio.sleep(0.01)
+                self.assertFalse(task.done())
+                self.assertFalse((self.folder / "movie.mp4").exists())
+            finally:
+                self.manager._set_task_paused("movie", False)
+            self.assertEqual(await asyncio.wait_for(task, timeout=2), ("success", 8))
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(paths[0], paths[1])
+        self.assertFalse(paths[0].parent.exists())
         self.assertEqual(self.existing.read_bytes(), b"existing")
 
     async def test_delete_while_waiting_for_capacity_releases_host_and_removes_directory(self):

@@ -622,6 +622,8 @@ class HlsFragmentTests(unittest.IsolatedAsyncioTestCase):
         options = self._captured_options()
 
         self.assertEqual(options["concurrent_fragment_downloads"], 1)
+        self.assertTrue(options["continuedl"])
+        self.assertFalse(options["skip_unavailable_fragments"])
 
     def test_fragment_concurrency_never_drops_below_one(self):
         # A zero would stall the download outright rather than merely slow it.
@@ -1571,6 +1573,35 @@ class AutoRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((images / "photo.jpg").is_file())
         self.assertTrue((images / "Chapter 1" / "clip.WEBM").is_file())
         self.assertFalse((self.root / "videos").exists())
+
+    async def test_mixed_album_uses_each_profile_and_counts_converted_gifs_as_images(self):
+        items = [
+            "https://cdn.example/clip.mp4",
+            {"url": "https://cdn.example/stream", "type": "hls"},
+            "https://cdn.example/picture.jpg",
+            {"url": "https://cdn.example/animation.mp4", "filename": "a.gif", "convert_to": "gif"},
+        ]
+        await self.manager.apply_runtime_settings({
+            **DEFAULT_SETTINGS, "max_concurrent_items": 1, "video_max_concurrent_items": 2,
+        })
+        active = {}
+
+        async def download(_session, task_id, _url, _output, index, _item, _logger, on_progress):
+            active[index] = (
+                self.manager.task_item_limiters[task_id].active,
+                self.manager.video_task_limiters[task_id].active,
+            )
+            await asyncio.sleep(0)
+            return "success", 1
+
+        self.manager._download_item = download
+        with patch.object(AutoRetryExtractor, "extract", return_value=items):
+            await self.run_to_completion()
+        self.assertEqual(active[0], (0, 1))
+        self.assertEqual(active[1], (0, 2))
+        self.assertEqual(active[2], (1, 2))
+        self.assertEqual(active[3], (1, 0))
+        self.assertNotIn(self.task_id, self.manager.video_task_limiters)
 
     async def test_converted_gif_uses_image_directory(self):
         del self.manager._download_item

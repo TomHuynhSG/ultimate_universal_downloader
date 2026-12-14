@@ -21,7 +21,7 @@ from pydantic import AliasChoices, BaseModel, Field, HttpUrl, field_validator
 from sqlalchemy import case
 from sqlalchemy.orm import Session
 
-from backend.core.config import get_settings, save_settings
+from backend.core.config import DEFAULT_SETTINGS, PERFORMANCE_PRESETS, get_settings, save_settings
 from backend.core.downloader import DownloadManager
 from backend.core.paths import PROJECT_ROOT, resolve_within, sanitize_component, task_output_path
 from backend.database.models import DownloadTask, SessionLocal
@@ -595,10 +595,14 @@ class SettingsUpdate(BaseModel):
     dark_mode: bool
     use_playwright: bool
     max_concurrent_tasks: int = Field(default=3, ge=1, le=20)
-    max_concurrent_items: int = Field(default=5, ge=1, le=50)
+    max_concurrent_items: int = Field(default=DEFAULT_SETTINGS["max_concurrent_items"], ge=1, le=50)
     max_global_items: int = Field(default=15, ge=1, le=200)
-    max_concurrent_per_host: int = Field(default=6, ge=1, le=50)
-    max_extract_concurrency: int = Field(default=8, ge=1, le=50)
+    max_concurrent_per_host: int = Field(default=DEFAULT_SETTINGS["max_concurrent_per_host"], ge=1, le=50)
+    max_extract_concurrency: int = Field(default=DEFAULT_SETTINGS["max_extract_concurrency"], ge=1, le=50)
+    video_max_concurrent_items: int = Field(default=DEFAULT_SETTINGS["video_max_concurrent_items"], ge=1, le=50)
+    video_max_concurrent_per_host: int = Field(default=DEFAULT_SETTINGS["video_max_concurrent_per_host"], ge=1, le=50)
+    video_range_connections: int = Field(default=DEFAULT_SETTINGS["video_range_connections"], ge=1, le=8)
+    video_hls_fragments: int = Field(default=DEFAULT_SETTINGS["video_hls_fragments"], ge=1, le=16)
     request_timeout_seconds: int = Field(default=30, ge=5, le=300)
     ui_scale: float = Field(default=1.0, ge=0.5, le=1.5)
 
@@ -636,11 +640,11 @@ def open_download_directory(req: OpenDownloadDirectoryRequest):
 
 @router.get("/settings")
 def api_get_settings():
-    return get_settings()
+    return {**get_settings(), "performance_presets": PERFORMANCE_PRESETS}
 
 
 @router.post("/settings")
 async def api_update_settings(req: SettingsUpdate):
-    settings = save_settings(req.model_dump())
+    settings = save_settings(req.model_dump(exclude_unset=True))
     runtime = await DownloadManager.get_instance().apply_runtime_settings(settings)
     return {"status": "ok", "settings": settings, "runtime": runtime}

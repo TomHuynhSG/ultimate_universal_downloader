@@ -2,7 +2,6 @@ import gc
 import os
 import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 
 import yt_dlp
@@ -72,6 +71,7 @@ class MediaProcessor:
         url, output_path, headers=None, fragment_concurrency=1, *, height=None,
         progress_hook=None, check_cancelled=None,
     ):
+        """Download into a private staging directory owned by the caller."""
         # An HLS replay arrives as thousands of small fragments fetched one
         # round-trip at a time, so the transfer is latency-bound rather than
         # bandwidth-bound: yt-dlp's default of one fragment at a time leaves
@@ -85,6 +85,10 @@ class MediaProcessor:
             "no_warnings": True,
             "noplaylist": True,
             "overwrites": True,
+            "continuedl": True,
+            "skip_unavailable_fragments": False,
+            "fragment_retries": 2,
+            "retries": 2,
             "concurrent_fragment_downloads": max(1, int(fragment_concurrency)),
             # yt-dlp starts its buffer growth over for every fragment. Reduce
             # tiny reads and progress formatting while retaining adaptive sizing
@@ -97,8 +101,7 @@ class MediaProcessor:
             # source if a fragment is missing or this quality disappears.
             height = int(height)
             options["format"] = f"bestvideo[height={height}]+bestaudio/best[height={height}]"
-            options["skip_unavailable_fragments"] = False
-            options.update(socket_timeout=12, retries=2, fragment_retries=2)
+            options["socket_timeout"] = 12
         if check_cancelled is not None:
             def on_progress(event):
                 check_cancelled()
@@ -111,19 +114,9 @@ class MediaProcessor:
             options["progress_hooks"] = [progress_hook]
         if headers:
             options["http_headers"] = headers
-        if height is None:
-            _download_hls(options, url, check_cancelled)
-            return
-
-        # yt-dlp also creates .ytdl and per-fragment files next to the output.
-        # Isolate the entire set so a different mirror never resumes those bytes.
-        with tempfile.TemporaryDirectory(prefix=".uud-", dir=Path(output_path).parent) as work:
-            staged = Path(work) / "video.mp4"
-            options["outtmpl"] = str(staged)
-            code = _download_hls(options, url, check_cancelled)
-            if code or not staged.is_file() or staged.stat().st_size == 0:
-                raise RuntimeError("HLS download did not produce a complete video")
-            os.replace(staged, output_path)
+        code = _download_hls(options, url, check_cancelled)
+        if code:
+            raise RuntimeError("HLS download did not finish successfully")
 
 
 def _download_until_cancelled(downloader, url, check_cancelled):

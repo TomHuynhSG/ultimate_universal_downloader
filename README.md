@@ -23,11 +23,21 @@ See the [plugin compatibility report](PLUGIN_AUDIT.md) for the sample checks and
 
 ### Faster video downloads
 
-Direct videos of **8 MiB or larger** can use spare download workers to fetch different parts of a file simultaneously. With the default settings a single movie can use up to five connections. The engine caps each video at eight and counts each request against the task, global, and per-host limits. Set **Per-host download limit** to **1** to use a single connection. Parallel downloads help most when the server limits each connection separately.
+Direct videos of **8 MiB or larger** can use spare download workers to fetch different parts of a file simultaneously. With the default settings a single movie can use up to five connections. The engine caps each direct video at eight and counts each request against the task, global, and per-host limits. Set **Ranges per direct video** to **1** to use a single connection. Parallel downloads help most when the server limits each connection separately.
 
-When spare workers are available, UUD requests the first 256 KiB. If the server returns the whole file, UUD keeps that stream. To split the file, the server must return the requested byte range, the total length, and a strong ETag or Last-Modified date. UUD checks each block against that version and writes blocks in order. A pause preserves the contiguous portion of the file. Inconsistent ranges or a changed version trigger a fresh single-stream download. After a rate-limit response, UUD backs off and retries serially.
+When spare workers are available, UUD requests the first 256 KiB. If the server returns the whole file, UUD keeps that stream. To split the file, the server must return the requested byte range, the total length, and a strong ETag or Last-Modified date. UUD checks each block against that version and writes blocks in order. A short read triggers a request for the missing bytes. Inconsistent ranges or a changed version trigger a fresh single-stream download.
+
+UUD reduces parallelism when connections fail. After HTTP 429 or 503 it retries with one connection and gradually adds workers after successful blocks. It accepts Retry-After delays in seconds or as HTTP dates, with a five-minute maximum. The dashboard shows the current range or fragment limit, bytes restored, transfer speed and estimated time remaining.
 
 HLS playlists already contain fragments. UUD uses yt-dlp's parallel fragment downloader with a 64 KiB initial read buffer and less frequent terminal updates. The direct-video size threshold does not apply to HLS.
+
+### Pausing and recovering videos
+
+**Direct videos.** When the server supports versioned ranges, keep the `.part` file and the adjacent `.uud-….resume` file together. UUD saves the contiguous prefix's length and SHA-256 digest after the first range, periodically during the transfer (16 MiB or 8 seconds), and when paused. The resume record contains a fingerprint of the source and version, without the URL or its query parameters.
+
+On restart, UUD checks the source, file version, length and opening bytes, then verifies the saved prefix on disk. This can take a moment for large videos. A refreshed signed URL can resume the same path with a matching strong ETag. Unverified trailing bytes are downloaded again. A mismatched or corrupt checkpoint starts a fresh download. Successful completion removes the checkpoint. If retries run out, **Restart** can reuse a matching checkpoint.
+
+**HLS videos.** Pausing releases the download slots and retains the current source's yt-dlp fragment files for resume within the app session. Switching mirrors or restarting the app starts a new HLS transfer. Missing fragments cause a retry or failure so a video with missing segments is never deliberately marked complete.
 
 ### aShemaleTube, Boyfriend.tv, Pornhub, and SpankBang video pages
 
@@ -129,32 +139,34 @@ The app stores these paths in the project-level `settings.json`. Existing instal
 | --- | ---: | --- |
 | `image_download_dir` | Desktop/Images | Image galleries, mixed tasks, converted GIFs and other non-video files |
 | `video_download_dir` | Desktop/Videos | Video-only tasks, including HLS downloads |
-| `max_concurrent_tasks` | 3 | Parent task pipelines allowed to extract or download at once |
-| `max_concurrent_items` | 5 | Active workers per task, including spare workers used for video ranges |
-| `max_global_items` | 15 | Hard ceiling for simultaneous media downloads across all tasks |
-| `max_concurrent_per_host` | 6 | Simultaneous media downloads allowed for one exact hostname |
-| `max_extract_concurrency` | 8 | Metadata/page requests allowed inside each optimized extractor |
-| `request_timeout_seconds` | 30 | Maximum wait for one HTTP operation; this is not a request delay |
+| `max_concurrent_tasks` | 3 | Tasks that can extract or download at once |
+| `max_global_items` | 15 | Download slots shared by images, direct video ranges and HLS fragments |
+| `request_timeout_seconds` | 30 | Timeout for extraction and direct HTTP requests, in seconds |
+| `max_concurrent_items` | 6 | Image downloads per task |
+| `max_concurrent_per_host` | 4 | Image downloads per hostname |
+| `max_extract_concurrency` | 4 | Parallel page lookups in supported gallery plugins |
+| `video_max_concurrent_items` | 6 | Video connections per task, including ranges and HLS fragments |
+| `video_max_concurrent_per_host` | 6 | Video connections per hostname across tasks |
+| `video_range_connections` | 5 | Parallel byte ranges per direct video, up to 8 |
+| `video_hls_fragments` | 6 | Concurrent fragment workers per HLS video, up to 16 |
 
-### Choosing safe concurrency values
+### Performance presets
 
-These controls limit requests at different layers. Effective media concurrency is the smallest applicable limit: running tasks × workers per task, the global limit, or the per-host limit. For example, the values **2 tasks**, **2 workers**, **3 global**, and **2 per host** can produce at most three simultaneous downloads overall and at most two to the same hostname.
+In **Settings**, choose profiles for **Images** and **Videos** independently, then select **Save**. Editing individual values shows **Custom**. The profiles leave **Shared limits** unchanged. In a mixed album each file follows its own profile, and converted GIFs use the image profile.
 
-Extraction is a separate phase. With extraction concurrency set to 2, each running optimized plugin may issue up to two metadata/page requests at once; two tasks extracting simultaneously may therefore issue four. Plugins may impose a lower site-specific cap. The per-host download limit is keyed by exact hostname, so a site using several CDN hostnames can exceed that number in aggregate; the global limit remains the final download safeguard.
+| Profile | Images per task | Images per host | Page lookups | Video slots per task | Video slots per host | Direct ranges per video | HLS fragments per video |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gentle | 2 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Balanced | 6 | 4 | 4 | 6 | 6 | 5 | 6 |
+| Fast | 10 | 8 | 6 | 10 | 10 | 8 | 10 |
 
-Use a conservative profile for sites that return `429`, `403`, CAPTCHA pages, connection resets, or incomplete collections:
+Start with **Balanced** for both. Choose **Gentle** for sites that throttle requests, reset connections or return incomplete galleries. **Fast** gives high-capacity servers more parallel work. If transfers slow down or you see HTTP 429, reduce concurrency and give the site time to recover. A limit of one still allows back-to-back requests.
 
-| Profile | Tasks | Workers/task | Global | Per host | Extraction | Timeout |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Modest (safe) | 1 | 2 | 2 | 1 | 1 | 45 s |
-| Balanced | 2 | 3 | 6 | 3 | 4 | 30 s |
-| Aggressive (risky) | 4 | 8 | 24 | 8 | 12 | 30 s |
+Each media type has its own per-host budget. If both types use the same hostname, their counts can add up. **Total download slots** limits their combined activity across all hosts. For example, four image downloads with a shared limit of six leave room for two video ranges. A gallery plugin can also impose a smaller cap on its parallel page lookups.
 
-The Settings page provides these three presets as one-click starting points; selecting one fills the fields but does not apply it until you choose **Save**. Start with Modest and raise one level at a time while watching task logs and failure counts. More concurrency is not always faster: server throttling, retries, and connection setup can reduce total throughput. After a rate-limit response, lower the preset and allow the site time to recover instead of immediately restarting the task.
+Saving resizes the task, host and shared limits. Active requests finish before usage drops to a lower limit. Each HLS download reserves available slots when yt-dlp starts and keeps that worker count until it finishes. Per-file range and fragment settings apply to new transfers. Request timeouts apply to new items and extraction phases.
 
-These are **concurrency** controls, not requests-per-second controls. A value of 1 prevents overlap but can still send sequential requests back-to-back. If a website requires a fixed delay, its plugin should implement shared asynchronous pacing with `asyncio.sleep()` or a rate limiter. Increasing the timeout only lets a slow request remain open longer; it does not make requests gentler and an unnecessarily low timeout can cause extra retries.
-
-Concurrency changes apply immediately after **Save**. When a limit is lowered below current activity, in-flight work is allowed to finish and the engine temporarily blocks replacement work until usage drains to the new limit. Increasing a limit wakes queued work immediately. Request-timeout changes apply to new download items and new extraction phases; they do not alter requests already in flight.
+Existing Modest, Balanced and Aggressive profiles map to Gentle, Balanced and Fast for both media types. Custom settings keep their image limits and seed the video controls from the previous worker and host values. Existing task counts, total download slots and timeouts stay in place. If the shared limit restricts a profile, Settings shows the effective counts and offers a button to raise the limit.
 
 ## Writing an Optimized Plugin
 

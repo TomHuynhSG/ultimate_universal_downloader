@@ -22,6 +22,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { downloadVersions, mergeDownloads } from './downloadSync.js'
+import PerformanceSettings from './PerformanceSettings.jsx'
 import './index.css'
 
 
@@ -32,50 +33,7 @@ const DOWNLOAD_DIRECTORIES = [
   ['image_download_dir', 'Image download directory'],
   ['video_download_dir', 'Video download directory'],
 ]
-const CONCURRENCY_PRESETS = [
-  {
-    id: 'modest',
-    label: 'Modest',
-    risk: 'Safe',
-    description: 'Sensitive sites',
-    values: {
-      max_concurrent_tasks: 1,
-      max_concurrent_items: 2,
-      max_global_items: 2,
-      max_concurrent_per_host: 1,
-      max_extract_concurrency: 1,
-      request_timeout_seconds: 45,
-    },
-  },
-  {
-    id: 'balanced',
-    label: 'Balanced',
-    risk: 'Normal',
-    description: 'Everyday use',
-    values: {
-      max_concurrent_tasks: 2,
-      max_concurrent_items: 3,
-      max_global_items: 6,
-      max_concurrent_per_host: 3,
-      max_extract_concurrency: 4,
-      request_timeout_seconds: 30,
-    },
-  },
-  {
-    id: 'aggressive',
-    label: 'Aggressive',
-    risk: 'Risky',
-    description: 'Fast CDNs only',
-    values: {
-      max_concurrent_tasks: 4,
-      max_concurrent_items: 8,
-      max_global_items: 24,
-      max_concurrent_per_host: 8,
-      max_extract_concurrency: 12,
-      request_timeout_seconds: 30,
-    },
-  },
-]
+
 
 const formatBytes = (bytes) => {
   if (!bytes) return '0 B'
@@ -151,6 +109,7 @@ const TaskCard = memo(function TaskCard({
   )
   const visibleChapters = chapters.slice(0, 60)
   const singleMedia = chapters.length === 1 && chapters[0][0] === 'Media' && totals.total === 1
+  const singleVideo = singleMedia && Boolean(meta.video_mode)
   const unavailable = task.status === 'failed' && meta.phase === 'unavailable'
 
   let borderColor = 'rgba(255,255,255,0.05)'
@@ -194,7 +153,7 @@ const TaskCard = memo(function TaskCard({
             </div>
           )}
 
-          {visibleChapters.length > 0 && (
+          {visibleChapters.length > 0 && !singleVideo && (
             <div style={{ marginTop: '14px', maxHeight: '150px', overflowY: 'auto', display: 'grid', gap: '9px' }}>
               {visibleChapters.map(([chapter, stats], index) => (
                 <div key={chapter} style={{ fontSize: '0.78rem' }}>
@@ -232,13 +191,26 @@ const TaskCard = memo(function TaskCard({
             {unavailable ? 'Source unavailable' : task.status}
             {task.priority && <span style={{ color: '#f59e0b', marginLeft: '6px' }}><Zap size={12} /> priority</span>}
           </p>
-          {totals.total > 0 && <p><Image size={13} /> {totals.done} / {totals.total}</p>}
+          {totals.total > 0 && !singleVideo && <p><Image size={13} /> {totals.done} / {totals.total}</p>}
           {totals.failed > 0 && <p style={{ color: '#f87171' }}>{totals.failed} failed</p>}
           {totals.size > 0 && <p><HardDrive size={13} /> {formatBytes(totals.size)}</p>}
-          {task.status === 'downloading' && meta.downloaded_bytes > 0 && (
-            <p><Download size={13} /> {formatBytes(meta.downloaded_bytes)}{meta.speed_bps > 0 ? ` • ${formatBytes(meta.speed_bps)}/s` : ''}</p>
+          {['downloading', 'paused'].includes(task.status) && meta.downloaded_bytes > 0 && (
+            <>
+              <p>
+                <Download size={13} /> {formatBytes(meta.downloaded_bytes)}
+                {meta.total_bytes > 0 && ` / ${meta.video_mode === 'hls' ? '≈' : ''}${formatBytes(meta.total_bytes)}`}
+                {task.status === 'downloading' && meta.speed_bps > 0 && ` • ${formatBytes(meta.speed_bps)}/s`}
+              </p>
+              {meta.video_mode && (
+                <p>
+                  {meta.video_mode === 'hls' ? 'HLS' : 'Direct'}
+                  {meta.video_slots > 1 && ` · up to ${meta.video_slots} ${meta.video_mode === 'hls' ? 'fragments' : 'ranges'}`}
+                  {meta.restored_bytes > 0 && ` · ${formatBytes(meta.restored_bytes)} restored`}
+                </p>
+              )}
+            </>
           )}
-          {task.status === 'downloading' && meta.eta_seconds !== undefined && <p style={{ color: '#10b981' }}><Clock size={13} /> {formatTime(meta.eta_seconds)}</p>}
+          {task.status === 'downloading' && meta.eta_seconds > 0 && <p style={{ color: '#10b981' }}><Clock size={13} /> {formatTime(meta.eta_seconds)} left</p>}
           {FINISHED_STATUSES.has(task.status) && meta.total_time_seconds !== undefined && <p><Clock size={13} /> {formatTime(meta.total_time_seconds)}</p>}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '7px', marginTop: '10px' }}>
             <button className="icon-button" onClick={() => onLogs(task.id, task.title)} title="Logs"><Info size={16} /></button>
@@ -291,6 +263,7 @@ function App() {
   const [logsModal, setLogsModal] = useState(null)
   const [settings, setSettings] = useState({ ui_scale: 1 })
   const [draftSettings, setDraftSettings] = useState(null)
+  const [presets, setPresets] = useState(null)
   const [toast, setToast] = useState(null)
   const downloadsRef = useRef(downloads)
   const scaleSaveTimer = useRef(null)
@@ -299,7 +272,8 @@ function App() {
 
   const loadSettings = useCallback(async () => {
     const response = await apiFetch('/settings')
-    const data = await response.json()
+    const { performance_presets, ...data } = await response.json()
+    setPresets(performance_presets)
     setSettings(data)
     return data
   }, [])
@@ -609,73 +583,45 @@ function App() {
       )}
 
       {draftSettings && (
-        <Modal onClose={() => setDraftSettings(null)} width="520px">
-          <h2>Settings</h2>
-          {DOWNLOAD_DIRECTORIES.map(([key, label]) => (
-            <div key={key} className="directory-setting">
-              <label htmlFor={key}>{label}</label>
-              <div className="directory-field">
-                <input
-                  id={key}
-                  className="input-field"
-                  value={draftSettings[key] || ''}
-                  onChange={(event) => setDraftSettings({ ...draftSettings, [key]: event.target.value })}
-                />
-                <button
-                  className="btn directory-open"
-                  type="button"
-                  title={`Open ${label.toLowerCase()}`}
-                  aria-label={`Open ${label.toLowerCase()}`}
-                  disabled={!draftSettings[key]?.trim()}
-                  onClick={() => openDirectory(key)}
-                >
-                  <FolderOpen size={16} /><span>Open</span>
-                </button>
-              </div>
-            </div>
-          ))}
-          <p className="directory-hint">Tasks with both images and videos stay together in the image directory.</p>
-          <label className="check"><input type="checkbox" checked={draftSettings.use_playwright ?? true} onChange={(event) => setDraftSettings({ ...draftSettings, use_playwright: event.target.checked })} /> Allow Playwright fallback</label>
-          <section className="preset-section" aria-labelledby="performance-preset-title">
-            <div className="preset-heading">
-              <strong id="performance-preset-title">Performance preset</strong>
-              <small>Choose a starting point, review the values, then Save.</small>
-            </div>
-            <div className="preset-grid">
-              {CONCURRENCY_PRESETS.map((preset) => {
-                const selected = Object.entries(preset.values).every(([key, value]) => draftSettings[key] === value)
-                return (
+        <Modal onClose={() => setDraftSettings(null)} width="800px">
+          <form className="settings-form" onSubmit={(event) => { event.preventDefault(); saveSettings() }}>
+            <h2>Settings</h2>
+            <PerformanceSettings draft={draftSettings} presets={presets} setDraft={setDraftSettings} />
+            <h3>Download folders</h3>
+            {DOWNLOAD_DIRECTORIES.map(([key, label]) => (
+              <div key={key} className="directory-setting">
+                <label htmlFor={key}>{label}</label>
+                <div className="directory-field">
+                  <input
+                    id={key}
+                    className="input-field"
+                    value={draftSettings[key] || ''}
+                    onChange={(event) => setDraftSettings({ ...draftSettings, [key]: event.target.value })}
+                  />
                   <button
-                    className={`preset-card preset-${preset.id}${selected ? ' selected' : ''}`}
+                    className="btn directory-open"
                     type="button"
-                    key={preset.id}
-                    aria-pressed={selected}
-                    title={`${preset.label}: ${preset.description}`}
-                    onClick={() => setDraftSettings((current) => ({ ...current, ...preset.values }))}
+                    title={`Open ${label.toLowerCase()}`}
+                    aria-label={`Open ${label.toLowerCase()}`}
+                    disabled={!draftSettings[key]?.trim()}
+                    onClick={() => openDirectory(key)}
                   >
-                    <span><strong>{preset.label}</strong><em>{preset.risk}</em></span>
-                    <small>{preset.description}</small>
+                    <FolderOpen size={16} /><span>Open</span>
                   </button>
-                )
-              })}
+                </div>
+              </div>
+            ))}
+            <p className="directory-hint">Tasks with both images and videos stay together in the image directory.</p>
+            <div className="settings-options">
+              <label className="check"><input type="checkbox" checked={draftSettings.use_playwright ?? true} onChange={(event) => setDraftSettings({ ...draftSettings, use_playwright: event.target.checked })} /> Allow Playwright fallback</label>
+              <label>UI scale: {draftSettings.ui_scale || 1}×<input type="range" min="0.5" max="1.5" step="0.1" value={draftSettings.ui_scale || 1} onChange={(event) => setDraftSettings({ ...draftSettings, ui_scale: Number(event.target.value) })} /></label>
             </div>
-          </section>
-          {[
-            ['max_concurrent_tasks', 'Concurrent tasks', 1, 20],
-            ['max_concurrent_items', 'Workers per task', 1, 50],
-            ['max_global_items', 'Global download limit', 1, 200],
-            ['max_concurrent_per_host', 'Per-host download limit', 1, 50],
-            ['max_extract_concurrency', 'Extraction concurrency', 1, 50],
-            ['request_timeout_seconds', 'Request timeout (seconds)', 5, 300],
-          ].map(([key, label, min, max]) => (
-            <label key={key}>{label}<input className="input-field compact" type="number" min={min} max={max} value={draftSettings[key]} onChange={(event) => setDraftSettings({ ...draftSettings, [key]: Number(event.target.value) })} /></label>
-          ))}
-          <label>UI scale: {draftSettings.ui_scale || 1}×<input type="range" min="0.5" max="1.5" step="0.1" value={draftSettings.ui_scale || 1} onChange={(event) => setDraftSettings({ ...draftSettings, ui_scale: Number(event.target.value) })} /></label>
-          <small>Concurrency changes apply live. Lower limits let active work finish, then drain to the new limit.</small>
-          <div className="modal-actions settings-actions">
-            <button className="btn" onClick={() => setDraftSettings(null)}>Cancel</button>
-            <button className="btn btn-primary" onClick={saveSettings} disabled={DOWNLOAD_DIRECTORIES.some(([key]) => !draftSettings[key]?.trim())}>Save</button>
-          </div>
+            <div className="modal-actions settings-actions">
+              <small>Save applies limits to new work. Active requests finish first.</small>
+              <button type="button" className="btn" onClick={() => setDraftSettings(null)}>Cancel</button>
+              <button className="btn btn-primary" type="submit" disabled={DOWNLOAD_DIRECTORIES.some(([key]) => !draftSettings[key]?.trim())}>Save</button>
+            </div>
+          </form>
         </Modal>
       )}
 
