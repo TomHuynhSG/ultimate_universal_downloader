@@ -2,7 +2,7 @@
 
 import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -14,17 +14,19 @@ from backend.plugins.video import include_hls_master, media_url, quality_key, vi
 
 def _video_page(url, domain, site):
     parts = urlsplit(url)
-    match = re.fullmatch(r"/videos/([0-9]+)/([a-zA-Z0-9_-]+)/?", parts.path)
+    match = re.fullmatch(r"/videos/([0-9]+)/([^/]+)/?", parts.path)
+    # Decode only the title segment. Encoded path separators must stay invalid.
+    slug = unquote(match[2]) if match else ""
     if (
         parts.scheme not in {"http", "https"}
         or parts.hostname not in {f"www.{domain}", domain}
         or parts.username is not None
         or parts.port not in {None, 80, 443}
-        or not match
+        or not re.fullmatch(r"[\w-]+", slug)
     ):
-        raise ValueError(f"Use a {site} /videos/<id>/<slug>/ link.")
-    video_id, slug = match.groups()
-    return f"https://www.{domain}/videos/{video_id}/{slug}/", video_id, slug
+        raise ValueError(f"Use a /videos/<id>/<slug>/ link from {site}.")
+    video_id = match[1]
+    return f"https://www.{domain}/videos/{video_id}/{quote(slug, safe='')}/", video_id, slug
 
 
 def _player_sources(soup):

@@ -79,6 +79,27 @@ class AShemaleTubeTests(unittest.IsolatedAsyncioTestCase):
         await AShemaleTubeExtractor(url).extract(session)
         session.get.assert_awaited_once_with(PAGE, timeout=9, allow_redirects=False)
 
+    async def test_encoded_and_literal_chinese_titles_use_the_same_page(self):
+        encoded = (
+            "https://www.ashemaletube.com/videos/1113886/"
+            "yuzichucunqi-%E9%B1%BC%E7%B1%BD%E5%82%A8%E5%AD%98%E5%99%A8-compilation-2/"
+        )
+        slug = "yuzichucunqi-鱼籽储存器-compilation-2"
+        for url in (encoded, f"https://www.ashemaletube.com/videos/1113886/{slug}/?ref=test"):
+            with self.subTest(url=url):
+                plugin = AShemaleTubeExtractor(url)
+                html = player({"mp4": [{"quality": "720p", "src": "https://cdn.ashemaletube.com/movie.mp4"}]})
+                session = self.session(html.replace("Example: A &amp; B?", ""))
+                item, = await plugin.extract(session)
+                session.get.assert_awaited_once_with(encoded, timeout=9, allow_redirects=False)
+                self.assertEqual(item["referer"], encoded)
+                self.assertEqual(item["filename"], f"{slug} 1113886 - ashemaletube.mp4")
+
+    async def test_encoded_separators_and_invalid_utf8_are_rejected_before_fetch(self):
+        for slug in ("a%2Fb", "a%5Cb", "%252f", "%00", "%FF", "%E9%B1", "bad%zz"):
+            with self.subTest(slug=slug), self.assertRaises(ValueError):
+                await AShemaleTubeExtractor(PAGE.replace("example-6", slug)).extract(None)
+
     async def test_master_selection_and_flat_video_output(self):
         for heights, expected in (
             ([480, 240, 720, 1080, 2160], 720),
