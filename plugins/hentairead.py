@@ -1,13 +1,76 @@
+import base64
 import json
 import re
-import base64
+from urllib.parse import urljoin, urlsplit
+
 from bs4 import BeautifulSoup
-from backend.plugins.base import BaseExtractor
+
+from backend.core.config import get_settings
+from backend.core.paths import sanitize_component
+from backend.plugins.base import BaseExtractor, SourceUnavailable
+from backend.plugins.video import media_url
+
 
 class HentaiReadExtractor(BaseExtractor):
-    URLS = ['hentairead.com/hentai/']
+    URLS = ["hentairead.com/hentai/", "hentairead.moe/hentai/"]
+    HOMEPAGE_HOST = "hentairead.moe"
+
+    async def _moe_reader(self, session):
+        parts = urlsplit(self.url)
+        match = re.fullmatch(r"/hentai/([\w-]+)(?:/([\w-]+)/p/[1-9]\d*)?/?", parts.path)
+        if not match or parts.hostname not in {"www.hentairead.moe", "hentairead.moe"}:
+            raise ValueError("Use a HentaiRead gallery or reader link.")
+        slug, language = match.groups()
+        gallery = f"https://hentairead.moe/hentai/{slug}"
+        timeout = get_settings()["request_timeout_seconds"]
+
+        async def fetch(url):
+            response = await session.get(url, timeout=timeout, allow_redirects=False)
+            if response.status_code != 200:
+                raise SourceUnavailable(f"HentaiRead returned HTTP {response.status_code}.")
+            return BeautifulSoup(response.text, "html.parser")
+
+        if not language:
+            soup = await fetch(gallery)
+            for link in soup.select("a[href]"):
+                reader = urljoin(gallery, link["href"])
+                found = re.fullmatch(re.escape(gallery) + r"/([\w-]+)/p/1/?", reader)
+                if found:
+                    language = found[1]
+                    break
+            if not language:
+                raise SourceUnavailable("HentaiRead did not list a reader for this gallery.")
+
+        reader = f"{gallery}/{language}/p/1"
+        soup = await fetch(reader)
+        heading = soup.select_one("h1 a") or soup.find("h1")
+        title = heading.get_text(" ", strip=True) if heading else slug
+        if gallery_id := re.search(r"-(\d+)$", slug):
+            title = f"{title} ({gallery_id[1]})"
+        self.title = sanitize_component(title, fallback="HentaiRead")
+        domains = ("readimg.site", "hentairead.moe")
+        poster = soup.select_one('meta[property="og:image"][content]')
+        if poster:
+            self.thumbnail = media_url(reader, poster["content"], domains)
+
+        # Both reader layouts render the same numbered pages in separate templates.
+        pages = {}
+        for image in soup.select("img[alt][src]"):
+            number = re.fullmatch(r"Page ([1-9]\d*)", image["alt"], re.I)
+            url = media_url(reader, image["src"], domains)
+            if number and url and urlsplit(url).path.startswith("/galleries/"):
+                pages.setdefault(int(number[1]), url)
+        if not pages:
+            raise SourceUnavailable("HentaiRead did not list any public reader pages.")
+        container = soup.select_one('[x-data^="reader("]')
+        total = re.search(r"\btotal:\s*(\d+)", container["x-data"]) if container else None
+        if max(pages) != len(pages) or (total and int(total[1]) != len(pages)):
+            raise RuntimeError("HentaiRead returned an incomplete page list.")
+        return [{"url": pages[n], "referer": reader} for n in sorted(pages)]
 
     async def extract(self, session):
+        if (urlsplit(self.url).hostname or "").endswith(".moe"):
+            return await self._moe_reader(session)
         read_url = self.url
         
         # If the user passed the main gallery page, we need to append the chapter reading path.

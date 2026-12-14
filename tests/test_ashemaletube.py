@@ -41,7 +41,7 @@ def master(*heights):
 
 class AShemaleTubeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.enterContext(patch("plugins.ashemaletube.get_settings", return_value={
+        self.enterContext(patch("backend.plugins.player_config.get_settings", return_value={
             "request_timeout_seconds": 9, "use_playwright": False,
         }))
         self.plugin = AShemaleTubeExtractor(PAGE)

@@ -1,4 +1,5 @@
 import inspect
+import re
 
 
 class SourceUnavailable(RuntimeError):
@@ -11,6 +12,17 @@ class SourceUnavailable(RuntimeError):
 
 class BaseExtractor:
     URLS = []
+    HOMEPAGE_HOST = None
+
+    @classmethod
+    def homepage(cls):
+        """Link to the site root even when routing requires a gallery or video path."""
+        host = cls.HOMEPAGE_HOST
+        if not host and cls.URLS:
+            host = cls.URLS[0].split("/", 1)[0].lstrip(".")
+        if host and re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}", host):
+            return f"https://{host}/"
+        return None
 
     def __init__(self, url, progress_callback=None):
         self.url = url

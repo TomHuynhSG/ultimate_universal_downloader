@@ -78,6 +78,9 @@ form > label { display: flex; align-items: center; color: white; }
 .modal-backdrop h2 { margin-bottom: 1rem; }
 .modal-row { display: grid; gap: 3px; padding: 10px 0; border-bottom: 1px solid var(--border-light); }
 .modal-row small { color: var(--text-muted); }
+.plugin-link { display: inline-flex; align-items: center; justify-self: start; gap: 6px; color: #93c5fd; text-decoration: none; }
+.plugin-link:hover, .plugin-link:focus-visible { color: #bfdbfe; text-decoration: underline; text-underline-offset: 3px; }
+.plugin-link:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; border-radius: 3px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 .modal-actions.vertical { flex-direction: column; }
 .log-viewer { height: 60vh; overflow: auto; padding: 14px; border-radius: 8px; color: #a7f3d0; background: #020617; font-size: .8rem; white-space: pre-wrap; user-select: text; }

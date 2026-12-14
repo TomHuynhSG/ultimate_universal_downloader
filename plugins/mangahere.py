@@ -2,6 +2,8 @@ import html as html_lib
 import re
 from urllib.parse import urljoin, urlparse
 
+from bs4 import BeautifulSoup
+
 from backend.core.config import get_settings
 from backend.plugins.base import BaseExtractor
 from backend.plugins.utils import bounded_map, deduplicate
@@ -13,6 +15,8 @@ class MangaHereExtractor(BaseExtractor):
     @staticmethod
     def _unpack(payload, radix, count, keywords):
         alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        if not 2 <= radix <= len(alphabet) or count > 10000:
+            raise ValueError("Invalid MangaHere image list")
 
         def encode(number):
             if number == 0:
@@ -38,7 +42,16 @@ class MangaHereExtractor(BaseExtractor):
 
     async def extract(self, session):
         timeout = get_settings()["request_timeout_seconds"]
-        response = await session.get(self.url, timeout=timeout)
+        parsed = urlparse(self.url)
+        if parsed.hostname not in {"mangahere.co", "www.mangahere.co", "mangahere.cc", "www.mangahere.cc"}:
+            raise ValueError("Use a MangaHere series or chapter URL.")
+        # The alias hosts redirect before applying the reader preference.
+        canonical = parsed._replace(scheme="https", netloc="www.mangahere.cc", fragment="").geturl()
+        chapter = re.fullmatch(r"(/manga/[^/]+/c\d+(?:\.\d+)?/)(?:\d+\.html)?", parsed.path)
+        # The vertical reader includes the entire chapter in one page. The
+        # default horizontal reader only includes the current page's controls.
+        page_url = urljoin(canonical, chapter[1] + "1.html") if chapter else canonical
+        response = await session.get(page_url, timeout=timeout, cookies={"readway": "2"})
         if response.status_code != 200:
             raise RuntimeError(f"MangaHere returned HTTP {response.status_code}")
         page_html = response.text
@@ -49,13 +62,16 @@ class MangaHereExtractor(BaseExtractor):
             value = html_lib.unescape(source.group(1))
             self.thumbnail = f"https:{value}" if value.startswith("//") else value
 
-        if "/c" in self.url and "/1.html" in self.url:
-            chapter_urls = [self.url]
+        if chapter:
+            chapter_urls = [page_url]
+            heading = BeautifulSoup(page_html, "html.parser").select_one(".reader-header-title-1")
+            if heading:
+                self.title = heading.get_text(" ", strip=True)
         else:
-            base_path = urlparse(self.url).path
-            links = re.findall(r'<a href="(/manga/[^"]+/c\d+(?:\.\d+)?/1\.html)"', page_html)
+            base_path = parsed.path.rstrip("/") + "/"
+            links = re.findall(r'href="(/manga/[^"]+/c\d+(?:\.\d+)?/1\.html)"', page_html)
             chapter_urls = [
-                urljoin(self.url, link)
+                urljoin(canonical, link)
                 for link in reversed(deduplicate(links))
                 if link.startswith(base_path)
             ]
@@ -63,7 +79,9 @@ class MangaHereExtractor(BaseExtractor):
             raise RuntimeError("No MangaHere chapters were found")
 
         async def fetch_chapter(chapter_url):
-            chapter_response = await session.get(chapter_url, timeout=timeout)
+            chapter_response = response if chapter else await session.get(
+                chapter_url, timeout=timeout, cookies={"readway": "2"}
+            )
             if chapter_response.status_code != 200:
                 raise RuntimeError(f"Chapter returned HTTP {chapter_response.status_code}")
             chapter_html = chapter_response.text
@@ -83,10 +101,13 @@ class MangaHereExtractor(BaseExtractor):
             if not images:
                 raise RuntimeError(f"Could not find image list in {chapter_url}")
             folder = self._chapter_title(chapter_html, chapter_url)
-            return [
+            items = [
                 {"url": f"https:{value.rstrip('\\\\')}", "folder": folder, "referer": chapter_url}
                 for value in re.findall(r"'(//.*?)'", images.group(1))
             ]
+            if not items:
+                raise RuntimeError(f"Empty MangaHere image list in {chapter_url}")
+            return items
 
         async def progress(completed, total, errors):
             await self.report_progress(

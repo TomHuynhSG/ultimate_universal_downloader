@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  ExternalLink,
   FolderOpen,
   HardDrive,
   Image,
@@ -584,7 +585,28 @@ function App() {
         </div>
       </main>
 
-      {showPlugins && <Modal onClose={() => setShowPlugins(false)}><h2>Loaded plugins</h2>{plugins.map((plugin) => <div key={plugin.name} className="modal-row"><strong>{plugin.name}</strong><small>{plugin.urls.join(', ')}</small></div>)}</Modal>}
+      {showPlugins && (
+        <Modal onClose={() => setShowPlugins(false)}>
+          <h2>Loaded plugins</h2>
+          {plugins.map((plugin) => (
+            <div key={plugin.name} className="modal-row">
+              {plugin.homepage ? (
+                <a
+                  className="plugin-link"
+                  href={plugin.homepage}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={plugin.homepage}
+                >
+                  <strong>{plugin.name}</strong>
+                  <ExternalLink size={14} aria-hidden="true" />
+                </a>
+              ) : <strong>{plugin.name}</strong>}
+              <small>{plugin.urls.join(', ')}</small>
+            </div>
+          ))}
+        </Modal>
+      )}
 
       {draftSettings && (
         <Modal onClose={() => setDraftSettings(null)} width="520px">

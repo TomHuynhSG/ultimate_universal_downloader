@@ -1,8 +1,12 @@
 import re
-import asyncio
+from pathlib import PurePosixPath
+from urllib.parse import urlsplit
+
 from bs4 import BeautifulSoup
+
 from backend.plugins.base import BaseExtractor
 from backend.plugins.utils import bounded_map
+
 
 class EHentaiExtractor(BaseExtractor):
     URLS = ['e-hentai.org']
@@ -75,30 +79,24 @@ class EHentaiExtractor(BaseExtractor):
                 })
                 
         # 5. Concurrently resolve real image URLs from image pages
-        real_image_items = []
-        sem = asyncio.Semaphore(3) # Max 3 concurrent HTML fetches to avoid E-Hentai IP ban
-        
         async def fetch_real_img(item):
-            async with sem:
-                try:
-                    img_resp = await session.get(item["page_url"])
-                    img_soup = BeautifulSoup(img_resp.text, "html.parser")
-                    real_img = img_soup.select_one("#img")
-                    if real_img:
-                        res = {
-                            "url": real_img["src"]
-                        }
-                        if item["filename"]:
-                            res["filename"] = item["filename"]
-                        return res
-                except Exception as e:
-                    print(f"Failed to extract e-hentai image page: {e}")
-                return None
-                
-        results = await bounded_map(image_page_items, fetch_real_img, limit=3, runtime_limited=True)
-        
-        for res in results:
-            if res:
-                real_image_items.append(res)
-                
-        return real_image_items
+            img_resp = await session.get(item["page_url"])
+            img_soup = BeautifulSoup(img_resp.text, "html.parser")
+            real_img = img_soup.select_one("#img[src]")
+            if img_resp.status_code != 200 or not real_img:
+                raise RuntimeError(f"E-Hentai image page unavailable: {item['page_url']}")
+            url = real_img["src"]
+            result = {"url": url, "referer": item["page_url"]}
+            if filename := item["filename"]:
+                # The reader can serve a WebP rendition of the original JPG/PNG.
+                suffix = PurePosixPath(urlsplit(url).path).suffix.lower()
+                if suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif"}:
+                    filename = str(PurePosixPath(filename).with_suffix(suffix))
+                result["filename"] = filename
+            return result
+
+        results = await bounded_map(
+            image_page_items, fetch_real_img, limit=3, runtime_limited=True, return_exceptions=True
+        )
+        self.extraction_errors = [str(result) for result in results if isinstance(result, Exception)]
+        return [result for result in results if isinstance(result, dict)]

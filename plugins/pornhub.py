@@ -91,6 +91,7 @@ async def _mp4_list(session, url, page_url, timeout):
 
 class PornHubExtractor(BaseExtractor):
     URLS = ["pornhub.com/view_video.php"]
+    HOMEPAGE_HOST = "www.pornhub.com"
     flat_directory = True
 
     async def extract(self, session):

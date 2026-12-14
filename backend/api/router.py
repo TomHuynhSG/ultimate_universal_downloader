@@ -583,7 +583,7 @@ def get_plugins():
     manager = DownloadManager.get_instance()
     return {
         "plugins": [
-            {"name": plugin.__name__, "urls": plugin.URLS}
+            {"name": plugin.__name__, "urls": plugin.URLS, "homepage": plugin.homepage()}
             for plugin in manager.plugin_manager.registry
         ]
     }
