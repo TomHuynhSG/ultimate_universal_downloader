@@ -21,6 +21,14 @@ If a network error or missing player data interrupts a video metadata lookup, UU
 
 See the [plugin compatibility report](PLUGIN_AUDIT.md) for the sample checks and known limitations. HentaiRead accepts both `hentairead.moe/hentai/<slug>` and direct reader links such as `hentairead.moe/hentai/<slug>/translated/p/1`. EightMuses accepts `comics.8muses.com/porn/album/<path>` and `8muses.io/g/<id>`.
 
+### Faster video downloads
+
+Direct videos of **8 MiB or larger** can use spare download workers to fetch different parts of a file simultaneously. With the default settings a single movie can use up to five connections. The engine caps each video at eight and counts each request against the task, global, and per-host limits. Set **Per-host download limit** to **1** to use a single connection. Parallel downloads help most when the server limits each connection separately.
+
+When spare workers are available, UUD requests the first 256 KiB. If the server returns the whole file, UUD keeps that stream. To split the file, the server must return the requested byte range, the total length, and a strong ETag or Last-Modified date. UUD checks each block against that version and writes blocks in order. A pause preserves the contiguous portion of the file. Inconsistent ranges or a changed version trigger a fresh single-stream download. After a rate-limit response, UUD backs off and retries serially.
+
+HLS playlists already contain fragments. UUD uses yt-dlp's parallel fragment downloader with a 64 KiB initial read buffer and less frequent terminal updates. The direct-video size threshold does not apply to HLS.
+
 ### aShemaleTube, Boyfriend.tv, Pornhub, and SpankBang video pages
 
 Paste a single public video link. These plugins select **720p**, then **1080p**, then the highest remaining resolution. At the same resolution they prefer direct MP4 over HLS. Pornhub and SpankBang can switch to a listed HLS backup at the same resolution if the MP4 transfer fails or stalls.
@@ -122,7 +130,7 @@ The app stores these paths in the project-level `settings.json`. Existing instal
 | `image_download_dir` | Desktop/Images | Image galleries, mixed tasks, converted GIFs and other non-video files |
 | `video_download_dir` | Desktop/Videos | Video-only tasks, including HLS downloads |
 | `max_concurrent_tasks` | 3 | Parent task pipelines allowed to extract or download at once |
-| `max_concurrent_items` | 5 | Fixed media-download workers created inside each task |
+| `max_concurrent_items` | 5 | Active workers per task, including spare workers used for video ranges |
 | `max_global_items` | 15 | Hard ceiling for simultaneous media downloads across all tasks |
 | `max_concurrent_per_host` | 6 | Simultaneous media downloads allowed for one exact hostname |
 | `max_extract_concurrency` | 8 | Metadata/page requests allowed inside each optimized extractor |

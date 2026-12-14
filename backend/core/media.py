@@ -86,6 +86,11 @@ class MediaProcessor:
             "noplaylist": True,
             "overwrites": True,
             "concurrent_fragment_downloads": max(1, int(fragment_concurrency)),
+            # yt-dlp starts its buffer growth over for every fragment. Reduce
+            # tiny reads and progress formatting while retaining adaptive sizing
+            # and per-read cancellation hooks.
+            "buffersize": 64 * 1024,
+            "progress_delta": 0.25,
         }
         if height is not None:
             # Keep separate audio renditions and let the task retry a different

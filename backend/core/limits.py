@@ -31,6 +31,14 @@ class ResizableLimiter:
             await self._condition.wait_for(lambda: self._active < self._limit)
             self._active += 1
 
+    async def try_acquire(self):
+        """Borrow spare capacity without waiting while holding another slot."""
+        async with self._condition:
+            if self._active >= self._limit:
+                return False
+            self._active += 1
+            return True
+
     async def release(self):
         async with self._condition:
             if self._active <= 0:

@@ -5,7 +5,6 @@ import datetime
 import hashlib
 import json
 import os
-import re
 import stat
 import threading
 import time
@@ -15,7 +14,9 @@ from pathlib import Path
 
 import aiofiles
 from curl_cffi.requests import AsyncSession
+from curl_cffi.requests.exceptions import RequestException
 
+from backend.core import ranges
 from backend.core.config import get_settings
 from backend.core.limits import ResizableLimiter
 from backend.core.media import MediaProcessor
@@ -29,6 +30,7 @@ from backend.core.paths import (
     task_output_path,
     unique_filename,
 )
+from backend.core.ranges import RangeUnsupported, VideoRanges
 from backend.core.streams import open_stream
 from backend.database.models import DownloadTask, SessionLocal
 from backend.plugins.base import InvalidVideoURL, SourceUnavailable
@@ -105,6 +107,13 @@ class TransferInterrupted(RuntimeError):
     """The owning task was paused or cancelled while a transfer was in flight."""
 
 
+def _check_retryable(response, attempt, filename):
+    if response.status_code in RETRYABLE_STATUSES:
+        retry_after = response.headers.get("retry-after")
+        delay = float(retry_after) if retry_after and retry_after.isdigit() else 2**attempt
+        raise RuntimeError(f"retry:{delay}:HTTP {response.status_code} for {filename}")
+
+
 async def _watched_chunks(
     response,
     stall_timeout,
@@ -123,26 +132,35 @@ async def _watched_chunks(
     window_started = time.monotonic()
     window_bytes = 0
     too_slow = None
+    loop = asyncio.get_running_loop()
+
+    def poll():
+        nonlocal timer
+        remaining = deadline - loop.time()
+        if remaining <= 0 or (interrupted and interrupted()):
+            scope.reschedule(0)
+        else:
+            timer = loop.call_later(min(poll_seconds, remaining), poll)
+
     while True:
-        next_chunk = asyncio.ensure_future(anext(chunks))
+        # Most reads are ready immediately. Await the iterator directly instead
+        # of scheduling a task and a second wait for every curl callback.
+        deadline = loop.time() + stall_timeout
+        timer = loop.call_later(min(poll_seconds, stall_timeout), poll)
+        scope = asyncio.timeout(None)
         try:
-            idle_started = time.monotonic()
-            while not next_chunk.done():
-                idle = time.monotonic() - idle_started
-                if idle >= stall_timeout:
-                    raise StalledTransfer(f"no data for {stall_timeout:g}s", received)
-                await asyncio.wait(
-                    {next_chunk}, timeout=min(poll_seconds, stall_timeout - idle)
-                )
-                if not next_chunk.done() and interrupted and interrupted():
-                    raise TransferInterrupted(f"after {received} bytes on this connection")
-        finally:
-            if not next_chunk.done():
-                next_chunk.cancel()
-        try:
-            chunk = next_chunk.result()
+            async with scope:
+                chunk = await anext(chunks)
+        except TimeoutError:
+            if not scope.expired():
+                raise
+            if interrupted and interrupted():
+                raise TransferInterrupted(f"after {received} bytes on this connection") from None
+            raise StalledTransfer(f"no data for {stall_timeout:g}s", received) from None
         except StopAsyncIteration:
             return
+        finally:
+            timer.cancel()
         if too_slow:
             # Only give up once more body is actually pending: a crawl that
             # just delivered the final chunk must still complete, or the resume
@@ -1321,6 +1339,77 @@ class DownloadManager:
                 return result
             logger.log(f"Switching to {mirrors[position + 1]['source']} from the beginning.")
 
+    @asynccontextmanager
+    async def _media_stream(self, session, task_id, url, headers, timeout, interrupted):
+        async with self.download_slot(url, task_id), AsyncExitStack() as streams:
+            if interrupted():
+                raise TransferInterrupted("before media request")
+            async with self._interruptible(task_id):
+                response = await streams.enter_async_context(open_stream(
+                    session, "GET", url, headers=headers, timeout=timeout, allow_redirects=True,
+                ))
+            yield response
+
+    async def _download_ranges(
+        self, session, task_id, url, headers, timeout, part_path, plan, connections,
+        interrupted, on_progress, has_backup, attempt,
+    ):
+        offset = await asyncio.to_thread(_file_size, part_path)
+        received = offset
+        watch = MirrorWatch() if has_backup else None
+        if plan.total < ranges.MIN_VIDEO_BYTES or attempt:
+            connections = 1
+        if on_progress:
+            on_progress(offset, plan.total)
+
+        async def read_range(start, stop, data):
+            nonlocal received
+            request_headers = {
+                **headers, "Range": f"bytes={start}-{stop - 1}", "If-Range": plan.validator,
+            }
+            async with self._media_stream(
+                session, task_id, url, request_headers, timeout, interrupted
+            ) as response:
+                _check_retryable(response, attempt, part_path.name)
+                plan.validate(response, start, stop)
+                remaining = stop - start
+                async for chunk in _watched_chunks(
+                    response, self.stall_timeout, self.low_speed_window,
+                    self.low_speed_rate, interrupted=interrupted,
+                ):
+                    if interrupted():
+                        raise TransferInterrupted("during video range")
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise RangeUnsupported("oversized range")
+                    data.extend(chunk)
+                    received += len(chunk)
+                    if watch:
+                        watch.check(received, received / plan.total, time.monotonic())
+                    if on_progress:
+                        on_progress(received, plan.total)
+
+        async def fetch(start, stop):
+            # Salvage one interrupted block without discarding sibling work.
+            data = bytearray()
+            try:
+                await read_range(start, stop, data)
+            except (RequestException, TimeoutError, StalledTransfer):
+                if not data or len(data) == stop - start:
+                    raise
+            if 0 < len(data) < stop - start:
+                await read_range(start + len(data), stop, data)
+            if len(data) != stop - start:
+                raise RuntimeError(f"retry:{2**attempt}:Incomplete video range")
+            return data
+
+        async with _buffered_output(part_path, "ab") as write:
+            await plan.download(
+                offset, connections, self.task_item_limiters.get(task_id), fetch, write
+            )
+        if await asyncio.to_thread(_file_size, part_path) != plan.total:
+            raise RangeUnsupported("unexpected assembled size")
+
     async def _download_single(
         self,
         session,
@@ -1366,6 +1455,27 @@ class DownloadManager:
         headers = {"Referer": referer or task_url}
         timeout = get_settings()["request_timeout_seconds"]
 
+        def interrupted():
+            return (
+                self.is_task_paused(task_id) or self.is_task_cancelled(task_id)
+                or self.is_chapter_cancelled(task_id, folder_name)
+            )
+
+        connections = 1
+        plan = None
+        if not is_hls and not convert_to and (
+            media_type == "video" or file_path.suffix.lower() in VIDEO_EXTENSIONS
+        ):
+            item_limiter = self.task_item_limiters.get(task_id)
+            if not item_limiter or item_limiter.active < item_limiter.limit:
+                connections = min(
+                    ranges.MAX_CONNECTIONS, self.host_limit,
+                    getattr(self.global_item_semaphore, "limit", 1),
+                    item_limiter.limit if item_limiter else ranges.MAX_CONNECTIONS,
+                )
+            if connections > 1:
+                headers["Accept-Encoding"] = "identity"
+
         attempt = 0
         free_reconnects = 0
         first_request = True
@@ -1404,104 +1514,110 @@ class DownloadManager:
                     logger.log(f"SUCCESS: Downloaded {filename} ({size} bytes)")
                     return "success", size
 
+                if plan:
+                    await self._download_ranges(
+                        session, task_id, image_url, headers, timeout, part_path, plan,
+                        connections, interrupted, on_progress, has_backup, attempt,
+                    )
+                    if interrupted():
+                        raise TransferInterrupted("after video ranges")
+                    await asyncio.to_thread(os.replace, part_path, file_path)
+                    logger.log(f"SUCCESS: Downloaded {filename} ({plan.total} bytes)")
+                    return "success", plan.total
+
                 request_headers = dict(headers)
+                probe = first_request and connections > 1
                 resume_from = 0 if first_request else await asyncio.to_thread(_file_size, part_path)
                 first_request = False
-                if resume_from:
+                if probe:
+                    request_headers["Range"] = f"bytes=0-{ranges.PROBE_BYTES - 1}"
+                elif resume_from:
                     request_headers["Range"] = f"bytes={resume_from}-"
 
-                async with self.download_slot(image_url, task_id):
-                    async with AsyncExitStack() as streams:
-                        async with self._interruptible(task_id):
-                            response = await streams.enter_async_context(open_stream(
-                                session,
-                                "GET",
-                                image_url,
-                                headers=request_headers,
-                                timeout=timeout,
-                                allow_redirects=True,
-                            ))
-                        if response.status_code == 416 and resume_from:
+                async with self._media_stream(
+                    session, task_id, image_url, request_headers, timeout, interrupted
+                ) as response:
+                    if response.status_code == 416 and resume_from:
+                        await asyncio.to_thread(part_path.unlink, missing_ok=True)
+                        raise RuntimeError(
+                            f"retry:0:Server rejected resume for {filename}"
+                        )
+                    _check_retryable(response, attempt, filename)
+                    if probe and response.status_code not in {200, 206}:
+                        raise RangeUnsupported(f"HTTP {response.status_code} for initial range")
+                    if response.status_code not in {200, 206}:
+                        await asyncio.to_thread(part_path.unlink, missing_ok=True)
+                        logger.log(
+                            f"ERROR: HTTP {response.status_code} while downloading {image_url}"
+                        )
+                        return "failed", 0
+                    initial_size = resume_from if response.status_code == 206 else 0
+                    write_mode = "ab" if initial_size else "wb"
+                    if probe and response.status_code == 206:
+                        plan = VideoRanges.from_probe(response)
+                    if plan:
+                        expected_size = ranges.PROBE_BYTES
+                        expected_total = plan.total
+                    else:
+                        try:
+                            expected_size = ranges.stream_length(response, initial_size)
+                        except RangeUnsupported as exc:
                             await asyncio.to_thread(part_path.unlink, missing_ok=True)
-                            raise RuntimeError(
-                                f"retry:0:Server rejected resume for {filename}"
-                            )
-                        if response.status_code in RETRYABLE_STATUSES:
-                            retry_after = response.headers.get("retry-after")
-                            delay = float(retry_after) if retry_after and retry_after.isdigit() else 2**attempt
-                            raise RuntimeError(
-                                f"retry:{delay}:HTTP {response.status_code} for {filename}"
-                            )
-                        if response.status_code not in {200, 206}:
-                            await asyncio.to_thread(part_path.unlink, missing_ok=True)
-                            logger.log(
-                                f"ERROR: HTTP {response.status_code} while downloading {image_url}"
-                            )
-                            return "failed", 0
-                        write_mode = "wb"
-                        initial_size = 0
-                        if resume_from and response.status_code == 206:
-                            content_range = response.headers.get("content-range", "")
-                            range_match = re.match(
-                                r"bytes\s+(\d+)-\d+/(?:\d+|\*)$", content_range
-                            )
-                            if not range_match or int(range_match.group(1)) != resume_from:
-                                await asyncio.to_thread(part_path.unlink, missing_ok=True)
-                                raise RuntimeError(
-                                    f"retry:0:Invalid resume response for {filename}"
-                                )
-                            write_mode = "ab"
-                            initial_size = resume_from
-                            logger.log(f"RESUMING: {filename} from {resume_from} bytes")
-                        content_type = response.headers.get("content-type", "").lower()
-                        if content_type.startswith("text/html") or content_type.startswith(
-                            "application/json"
-                        ):
-                            await asyncio.to_thread(part_path.unlink, missing_ok=True)
-                            logger.log(
-                                f"ERROR: Unexpected {content_type} response for {filename}"
-                            )
-                            return "failed", 0
-                        expected = response.headers.get("content-length")
-                        expected_size = (int(expected) if expected and expected.isdigit() and not response.headers.get("content-encoding") else None)
-                        response_written = 0
-                        cancelled_during_transfer = False
+                            raise RuntimeError(f"retry:0:Invalid resume response for {filename}") from exc
                         expected_total = (
                             initial_size + expected_size if expected_size is not None else None
                         )
-                        async with _buffered_output(part_path, write_mode) as write:
-                            async for chunk in _watched_chunks(
-                                response,
-                                self.stall_timeout,
-                                MIRROR_SPEED_WINDOW if has_backup else self.low_speed_window,
-                                MIRROR_MIN_RATE if has_backup else self.low_speed_rate,
-                                interrupted=lambda: self.is_task_paused(task_id)
-                                or self.is_task_cancelled(task_id)
-                                or self.is_chapter_cancelled(task_id, folder_name),
-                            ):
-                                if self.is_task_cancelled(task_id) or self.is_chapter_cancelled(task_id, folder_name):
-                                    cancelled_during_transfer = True
-                                    break
-                                if chunk:
-                                    await write(chunk)
-                                    response_written += len(chunk)
-                                    if on_progress:
-                                        on_progress(initial_size + response_written, expected_total)
-                                if self.is_task_paused(task_id):
-                                    raise TransferInterrupted(
-                                        f"paused at {initial_size + response_written} bytes"
-                                    )
-                        if cancelled_during_transfer:
-                            await asyncio.to_thread(part_path.unlink, missing_ok=True)
-                            return "cancelled", 0
-                        if expected_size is not None and response_written != expected_size:
-                            raise RuntimeError(
-                                f"retry:{2**attempt}:Incomplete {filename}: "
-                                f"expected {expected_size}, received {response_written}"
-                            )
-                        written = initial_size + response_written
-                        if written <= 0:
-                            raise RuntimeError(f"retry:{2**attempt}:Empty response for {filename}")
+                        if initial_size:
+                            logger.log(f"RESUMING: {filename} from {initial_size} bytes")
+                    content_type = response.headers.get("content-type", "").lower()
+                    if content_type.startswith("text/html") or content_type.startswith(
+                        "application/json"
+                    ):
+                        await asyncio.to_thread(part_path.unlink, missing_ok=True)
+                        logger.log(
+                            f"ERROR: Unexpected {content_type} response for {filename}"
+                        )
+                        return "failed", 0
+                    response_written = 0
+                    cancelled_during_transfer = False
+                    async with _buffered_output(part_path, write_mode) as write:
+                        async for chunk in _watched_chunks(
+                            response,
+                            self.stall_timeout,
+                            MIRROR_SPEED_WINDOW if has_backup else self.low_speed_window,
+                            MIRROR_MIN_RATE if has_backup else self.low_speed_rate,
+                            interrupted=interrupted,
+                        ):
+                            if self.is_task_cancelled(task_id) or self.is_chapter_cancelled(task_id, folder_name):
+                                cancelled_during_transfer = True
+                                break
+                            if chunk:
+                                if plan and response_written + len(chunk) > expected_size:
+                                    raise RangeUnsupported("oversized initial range")
+                                await write(chunk)
+                                response_written += len(chunk)
+                                if on_progress:
+                                    on_progress(initial_size + response_written, expected_total)
+                            if self.is_task_paused(task_id):
+                                raise TransferInterrupted(
+                                    f"paused at {initial_size + response_written} bytes"
+                                )
+                    if cancelled_during_transfer:
+                        await asyncio.to_thread(part_path.unlink, missing_ok=True)
+                        return "cancelled", 0
+                    if expected_size is not None and response_written != expected_size:
+                        raise RuntimeError(
+                            f"retry:{2**attempt}:Incomplete {filename}: "
+                            f"expected {expected_size}, received {response_written}"
+                        )
+                    written = initial_size + response_written
+                    if written <= 0:
+                        raise RuntimeError(f"retry:{2**attempt}:Empty response for {filename}")
+
+                if plan and written < plan.total:
+                    if plan.total >= ranges.MIN_VIDEO_BYTES:
+                        logger.log(f"Downloading {filename} with up to {connections} parallel ranges.")
+                    continue
 
                 if convert_to:
                     converted_path = file_path.with_name(
@@ -1569,6 +1685,15 @@ class DownloadManager:
                 await asyncio.to_thread(os.replace, part_path, file_path)
                 logger.log(f"SUCCESS: Downloaded {filename} ({written} bytes)")
                 return "success", written
+            except RangeUnsupported as exc:
+                # A server may ignore If-Range or change the file between requests.
+                # Never append a replacement representation to the previous prefix.
+                plan = None
+                await asyncio.to_thread(part_path.unlink, missing_ok=True)
+                if on_progress:
+                    on_progress(0, None)
+                logger.log(f"WARN: {exc}. Restarting {filename} with a single stream.")
+                continue
             except TransferInterrupted as exc:
                 # Drop the connection so a paused task stops using bandwidth,
                 # then pick the partial file up again with a range request.
@@ -1593,6 +1718,7 @@ class DownloadManager:
                     exc, attempt, is_hls, part_path, filename, image_url, logger, task_id
                 )
             except SlowMirror:
+                await asyncio.to_thread(part_path.unlink, missing_ok=True)
                 raise
             except Exception as exc:
                 if self.is_task_cancelled(task_id) or self.is_chapter_cancelled(task_id, folder_name):
