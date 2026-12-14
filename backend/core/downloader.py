@@ -11,7 +11,6 @@ import threading
 import time
 import urllib.parse
 from contextlib import AsyncExitStack, asynccontextmanager
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from weakref import WeakValueDictionary
 
@@ -23,7 +22,7 @@ from backend.core import ranges
 from backend.core.checkpoint import VideoCheckpoint
 from backend.core.config import get_settings
 from backend.core.limits import ResizableLimiter
-from backend.core.media import MediaProcessor
+from backend.core.media import HlsRequestError, MediaProcessor
 from backend.core.paths import (
     MAX_FILENAME_LENGTH,
     MAX_MOVIE_FILENAME_LENGTH,
@@ -35,16 +34,16 @@ from backend.core.paths import (
     unique_filename,
 )
 from backend.core.ranges import RangeUnsupported, VideoRanges
-from backend.core.streams import open_stream
+from backend.core.streams import RETRYABLE_STATUSES, open_stream, retry_delay
 from backend.database.models import DownloadTask, SessionLocal
 from backend.plugins.base import InvalidVideoURL, SourceUnavailable
 from backend.plugins.manager import PluginManager
 from backend.plugins.utils import resize_runtime_extraction_limit
 
 
-RETRYABLE_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 MAX_AUTO_RETRIES = 2
 METADATA_RETRY_DELAY = 2
+HLS_RESUME_DELAY = 2
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm"}
 KNOWN_EXTENSIONS = VIDEO_EXTENSIONS | {
     ".avif",
@@ -151,15 +150,7 @@ class _ByteReporter:
 
 def _check_retryable(response, attempt, filename):
     if response.status_code in RETRYABLE_STATUSES:
-        retry_after = response.headers.get("retry-after", "").strip()
-        delay = 2**attempt
-        if retry_after.isdigit():
-            delay = float(retry_after)
-        elif retry_after:
-            try:
-                delay = max(0, parsedate_to_datetime(retry_after).timestamp() - time.time())
-            except (ValueError, TypeError, OverflowError, OSError):
-                pass
+        delay = retry_delay(response.headers, 2**attempt)
         raise RuntimeError(f"retry:{delay}:HTTP {response.status_code} for {filename}")
 
 
@@ -231,17 +222,27 @@ def _utcnow():
     return datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
 
 
-def _hls_progress_hook(report, watch=None):
+def _hls_progress_hook(report, watch=None, logger=None):
     """Forward yt-dlp worker updates to the same byte reporter as direct files."""
     loop = asyncio.get_running_loop()
     lock = threading.Lock()
     tracks = {}
     track_count = 1
     next_report = 0.0
+    next_warning = 0.0
 
     def hook(event):
-        nonlocal next_report, track_count
+        nonlocal next_report, next_warning, track_count
         status = event.get("status")
+        if status == "retrying" and logger:
+            with lock:
+                now = time.monotonic()
+                if now >= next_warning and not loop.is_closed():
+                    next_warning = now + 5
+                    loop.call_soon_threadsafe(
+                        logger.log, f"HTTP {event['http_status']} on HLS request. Retrying in place."
+                    )
+            return
         if status not in {"downloading", "finished"}:
             return
         with lock:
@@ -871,7 +872,7 @@ class DownloadManager:
             event.set()
 
     @asynccontextmanager
-    async def download_slot(self, url, task_id, *, video=False, hls=False):
+    async def download_slot(self, url, task_id, *, video=False, hls=False, hls_limit=None):
         hostname = (urllib.parse.urlparse(url).hostname or "unknown").lower()
         hosts, limit = self.host_semaphores, self.host_limit
         if video and self.video_settings:
@@ -885,7 +886,7 @@ class DownloadManager:
                 await stack.enter_async_context(host_semaphore)
                 await stack.enter_async_context(self.global_item_semaphore)
             if not hls or not self.video_settings:
-                yield limit
+                yield min(limit, hls_limit) if hls_limit else limit
                 return
 
             # yt-dlp owns its worker threads. Reserve spare slots up front and
@@ -894,7 +895,10 @@ class DownloadManager:
             if task_id in self.video_task_limiters:
                 budgets.append(self.video_task_limiters[task_id])
             fragments = 1
-            while fragments < self.video_settings["video_hls_fragments"]:
+            target = self.video_settings["video_hls_fragments"]
+            if hls_limit:
+                target = min(hls_limit, target)
+            while fragments < target:
                 async with AsyncExitStack() as extra:
                     for budget in budgets:
                         if not await budget.try_acquire():
@@ -1572,10 +1576,11 @@ class DownloadManager:
     async def _download_hls_item(
         self, task_id, url, headers, file_path, height, interrupted, on_progress, has_backup, logger,
     ):
-        # Keep yt-dlp's fragment journal for pauses on this source only. Never
+        # Keep yt-dlp's fragment journal for pauses and same-source recovery. Never
         # reuse a playlist's fragment numbers for a different rendition.
         with tempfile.TemporaryDirectory(prefix=".uud-", dir=file_path.parent) as work:
             staged = Path(work) / "video.mp4"
+            hls_limit = None
             while True:
                 stopped = threading.Event()
 
@@ -1589,9 +1594,11 @@ class DownloadManager:
                     options["height"] = height
                 if on_progress or has_backup:
                     watch = MirrorWatch() if has_backup else None
-                    options["progress_hook"] = _hls_progress_hook(on_progress, watch)
+                    options["progress_hook"] = _hls_progress_hook(on_progress, watch, logger)
                 try:
-                    async with self.download_slot(url, task_id, video=True, hls=True) as fragments:
+                    async with self.download_slot(
+                        url, task_id, video=True, hls=True, hls_limit=hls_limit
+                    ) as fragments:
                         check_cancelled()
                         if isinstance(on_progress, _ByteReporter):
                             on_progress.video("hls", fragments)
@@ -1606,6 +1613,21 @@ class DownloadManager:
                             await asyncio.gather(transfer, return_exceptions=True)
                             raise
                     check_cancelled()
+                except HlsRequestError as exc:
+                    # Reopen the same playlist once, giving the CDN a break
+                    # and returning the reserved slots during the cooldown.
+                    if hls_limit or not exc.can_resume:
+                        raise
+                    hls_limit = max(1, fragments // 2)
+                    delay = max(HLS_RESUME_DELAY, exc.delay)
+                    logger.log(
+                        f"WARN: {exc}. Resuming this source in {delay:g}s with "
+                        f"up to {hls_limit} connection(s), keeping completed fragments."
+                    )
+                    async with self._interruptible(task_id):
+                        await asyncio.sleep(delay)
+                    await self.wait_until_runnable(task_id)
+                    continue
                 except TransferInterrupted:
                     if not self.is_task_paused(task_id) or self.is_task_cancelled(task_id):
                         raise
@@ -1972,6 +1994,9 @@ class DownloadManager:
                 if self.is_task_cancelled(task_id) or self.is_chapter_cancelled(task_id, folder_name):
                     await discard_partial()
                     return "cancelled", 0
+                if isinstance(exc, HlsRequestError):
+                    logger.log(f"WARN: {exc}. Stopping this source.")
+                    return "failed", 0
                 if is_hls and has_backup:
                     # yt-dlp has already retried individual requests/fragments.
                     logger.log(f"WARN: HLS source failed ({type(exc).__name__}).")

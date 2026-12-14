@@ -2,9 +2,115 @@ import gc
 import os
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import yt_dlp
+from yt_dlp.networking.exceptions import HTTPError
+
+from backend.core.streams import RETRYABLE_STATUSES, retry_delay
+
+
+HLS_RETRY_DELAYS = (0.25, 0.75, 1.5)
+HLS_RETRYABLE_STATUSES = RETRYABLE_STATUSES | {404}
+MAX_HLS_COOLDOWN = 30
+
+
+class HlsRequestError(RuntimeError):
+    """Stop this group of workers without entering yt-dlp's fatal close path."""
+
+    def __init__(self, status, delay):
+        self.status = status
+        self.delay = delay
+        super().__init__(f"HLS request failed (HTTP {status})")
+
+    @property
+    def can_resume(self):
+        return self.status in HLS_RETRYABLE_STATUSES and self.delay <= MAX_HLS_COOLDOWN
+
+
+class _HlsRequests:
+    """Retry a missing segment in place and bound how far peers run ahead."""
+
+    def __init__(self, urlopen, options, check_cancelled):
+        self.urlopen = urlopen
+        self.check_cancelled = check_cancelled
+        self.hooks = options.get("progress_hooks", ())
+        self.workers = options["concurrent_fragment_downloads"]
+        self.condition = threading.Condition()
+        self.recovering = 0
+        self.ahead = 0
+        self.cooldown = 0
+        self.failure = None
+
+    def _check(self):
+        if self.check_cancelled:
+            self.check_cancelled()
+        if self.failure:
+            raise HlsRequestError(*self.failure)
+
+    def _wait_for_turn(self, deadline=None):
+        # yt-dlp submits the entire playlist to its pool. While one worker
+        # retries, let peers prefetch a small window instead of the whole film.
+        with self.condition:
+            while True:
+                self._check()
+                remaining = max(self.cooldown, deadline or 0) - time.monotonic()
+                if remaining > 0:
+                    self.condition.wait(min(remaining, 0.1))
+                elif deadline is not None or not self.recovering:
+                    return
+                elif self.ahead:
+                    self.ahead -= 1
+                    return
+                else:
+                    self.condition.wait(0.1)
+
+    def __call__(self, request, *args, **kwargs):
+        self._wait_for_turn()
+        retries = 0
+        try:
+            while True:
+                try:
+                    return self.urlopen(request, *args, **kwargs)
+                except HTTPError as exc:
+                    status = exc.status
+                    # Leave range negotiation (416) and redirects to yt-dlp.
+                    if getattr(request, "method", "GET") != "GET" or status < 400 or status == 416:
+                        raise
+                    after = retry_delay(exc.response.headers, 0)
+                    exc.close()
+
+                # On fatal HTTPError, yt-dlp can close the shared output from
+                # a worker while the ordered writer is still appending to it.
+                # A separate exception leaves the last committed journal intact.
+                with self.condition:
+                    self._check()
+                    error = HlsRequestError(status, after)
+                    if not error.can_resume or retries >= len(HLS_RETRY_DELAYS):
+                        self.failure = (status, after)
+                        self.condition.notify_all()
+                        raise error
+                    if not retries:
+                        if not self.recovering:
+                            self.ahead = self.workers * 2
+                        self.recovering += 1
+                    delay = max(after, HLS_RETRY_DELAYS[retries])
+                    deadline = time.monotonic() + delay
+                    if status == 429 or after:
+                        self.ahead = 0
+                        self.cooldown = max(self.cooldown, deadline)
+                    retries += 1
+                if retries == 1:
+                    for hook in self.hooks:
+                        hook({"status": "retrying", "http_status": status})
+                self._wait_for_turn(deadline)
+        finally:
+            if retries:
+                with self.condition:
+                    self.recovering -= 1
+                    self.condition.notify_all()
 
 
 class MediaProcessor:
@@ -82,6 +188,7 @@ class MediaProcessor:
             "format": "bestvideo+bestaudio/best",
             "merge_output_format": "mp4",
             "quiet": True,
+            "noprogress": True,
             "no_warnings": True,
             "noplaylist": True,
             "overwrites": True,
@@ -119,30 +226,19 @@ class MediaProcessor:
             raise RuntimeError("HLS download did not finish successfully")
 
 
-def _download_until_cancelled(downloader, url, check_cancelled):
-    # A stalled fragment can be retried without a single progress callback.
-    # Guard requests only on the instance owned by this transfer.
-    urlopen = downloader.urlopen
-
-    def open_if_active(*args, **kwargs):
-        check_cancelled()
-        return urlopen(*args, **kwargs)
-
-    check_cancelled()
-    downloader.urlopen = open_if_active
-    try:
-        return downloader.download([url])
-    finally:
-        del downloader.urlopen
-
-
 def _download_hls(options, url, check_cancelled):
     downloader = None
     try:
         with yt_dlp.YoutubeDL(options) as downloader:
             if check_cancelled is not None:
-                return _download_until_cancelled(downloader, url, check_cancelled)
-            return downloader.download([url])
+                check_cancelled()
+            # A stalled fragment can retry without a single progress callback.
+            # Guard requests only on the instance owned by this transfer.
+            downloader.urlopen = _HlsRequests(downloader.urlopen, options, check_cancelled)
+            try:
+                return downloader.download([url])
+            finally:
+                del downloader.urlopen
     except Exception as exc:
         if os.name != "nt":
             raise

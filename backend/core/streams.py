@@ -1,4 +1,21 @@
+import time
 from contextlib import asynccontextmanager
+from email.utils import parsedate_to_datetime
+
+
+RETRYABLE_STATUSES = {408, 425, 429, 500, 502, 503, 504}
+
+
+def retry_delay(headers, default):
+    value = headers.get("retry-after", "").strip()
+    try:
+        if value.isdigit():
+            return float(value)
+        if value:
+            return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    return default
 
 
 @asynccontextmanager

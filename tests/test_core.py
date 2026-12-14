@@ -604,6 +604,9 @@ class HlsFragmentTests(unittest.IsolatedAsyncioTestCase):
             def download(self, urls):
                 captured["_urls"] = urls
 
+            def urlopen(self, request):
+                raise AssertionError("Unexpected network request")
+
         with patch("backend.core.media.yt_dlp.YoutubeDL", FakeYoutubeDL):
             if fragment_concurrency is None:
                 MediaProcessor.download_video("https://x/y.m3u8", "out.mp4")

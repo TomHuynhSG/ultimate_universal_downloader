@@ -1,3 +1,4 @@
+import logging
 import socket
 import threading
 import time
@@ -11,9 +12,19 @@ from backend.app import app
 server = None
 
 
+def _show_access_log(record):
+    # Keep failed polls and all other requests visible alongside task logs.
+    args = record.args
+    return not (
+        isinstance(args, tuple) and len(args) == 5
+        and args[1:3] == ("POST", "/api/downloads/sync") and args[4] == 200
+    )
+
+
 def run_api():
     global server
     config = uvicorn.Config(app, host="127.0.0.1", port=8000, log_level="info")
+    logging.getLogger("uvicorn.access").addFilter(_show_access_log)
     server = uvicorn.Server(config)
     server.run()
 

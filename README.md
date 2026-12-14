@@ -29,7 +29,7 @@ When spare workers are available, UUD requests the first 256 KiB. If the server 
 
 UUD reduces parallelism when connections fail. After HTTP 429 or 503 it retries with one connection and gradually adds workers after successful blocks. It accepts Retry-After delays in seconds or as HTTP dates, with a five-minute maximum. The dashboard shows the current range or fragment limit, bytes restored, transfer speed and estimated time remaining.
 
-HLS playlists already contain fragments. UUD uses yt-dlp's parallel fragment downloader with a 64 KiB initial read buffer and less frequent terminal updates. The direct-video size threshold does not apply to HLS.
+HLS playlists already contain fragments. UUD uses yt-dlp's parallel fragment downloader with a 64 KiB initial read buffer and reports progress in the dashboard. The direct-video size threshold does not apply to HLS.
 
 ### Pausing and recovering videos
 
@@ -37,7 +37,7 @@ HLS playlists already contain fragments. UUD uses yt-dlp's parallel fragment dow
 
 On restart, UUD checks the source, file version, length and opening bytes, then verifies the saved prefix on disk. This can take a moment for large videos. A refreshed signed URL can resume the same path with a matching strong ETag. Unverified trailing bytes are downloaded again. A mismatched or corrupt checkpoint starts a fresh download. Successful completion removes the checkpoint. If retries run out, **Restart** can reuse a matching checkpoint.
 
-**HLS videos.** Pausing releases the download slots and retains the current source's yt-dlp fragment files for resume within the app session. Switching mirrors or restarting the app starts a new HLS transfer. Missing fragments cause a retry or failure so a video with missing segments is never deliberately marked complete.
+**HLS videos.** UUD retries temporary HTTP errors, including fragment 404s, up to three times in place. Other workers can fetch a limited number of upcoming fragments during recovery. If the error persists, UUD releases the download slots, waits at least two seconds and reopens the same source once with up to half the previous connections (minimum one). A server asking for more than 30 seconds of backoff ends this source attempt. Pauses and same-source recovery retain completed fragments during the session. Switching mirrors or restarting the app starts a new HLS transfer. If a required fragment stays unavailable, the source fails without publishing an incomplete video.
 
 ### aShemaleTube, Boyfriend.tv, Pornhub, and SpankBang video pages
 
@@ -164,7 +164,7 @@ Start with **Balanced** for both. Choose **Gentle** for sites that throttle requ
 
 Each media type has its own per-host budget. If both types use the same hostname, their counts can add up. **Total download slots** limits their combined activity across all hosts. For example, four image downloads with a shared limit of six leave room for two video ranges. A gallery plugin can also impose a smaller cap on its parallel page lookups.
 
-Saving resizes the task, host and shared limits. Active requests finish before usage drops to a lower limit. Each HLS download reserves available slots when yt-dlp starts and keeps that worker count until it finishes. Per-file range and fragment settings apply to new transfers. Request timeouts apply to new items and extraction phases.
+Saving resizes the task, host and shared limits. Active requests finish before usage drops to a lower limit. Each HLS download reserves available slots when yt-dlp starts or resumes. Per-file range and fragment settings apply to new transfers. Request timeouts apply to new items and extraction phases.
 
 Existing Modest, Balanced and Aggressive profiles map to Gentle, Balanced and Fast for both media types. Custom settings keep their image limits and seed the video controls from the previous worker and host values. Existing task counts, total download slots and timeouts stay in place. If the shared limit restricts a profile, Settings shows the effective counts and offers a button to raise the limit.
 
