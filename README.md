@@ -13,7 +13,23 @@ UUD is a Windows-oriented desktop media downloader with a React interface, FastA
 - **Direct-first extraction:** plugins use HTTP/JSON metadata whenever possible. Playwright is an optional compatibility fallback for sites that genuinely require JavaScript execution.
 - **Safer filesystem and API behavior:** validated URLs, hostname-aware plugin routing, path containment, Windows-safe names, and guarded file deletion.
 
-Built-in extractors currently cover AllManga, AllPornComic, E-Hentai, EightMuses, HentaiFox, HentaiRead, Hitomi, Luscious, MangaHere, NHentai, NovelCrow, SexTB, WeebCentral, and X/Twitter. Sites change frequently, so extractor support is best effort.
+Built-in extractors currently cover AllManga, AllPornComic, aShemaleTube, E-Hentai, EightMuses, HentaiFox, HentaiRead, Hitomi, Luscious, MangaHere, NHentai, NovelCrow, Pornhub, SexTB, SpankBang, WeebCentral, and X/Twitter. Sites change frequently, so extractor support is best effort.
+
+### aShemaleTube, Pornhub, and SpankBang video pages
+
+Paste a single public video link. These plugins select **720p**, then **1080p**, then the highest remaining resolution. At the same resolution they prefer direct MP4 over HLS. Pornhub and SpankBang can switch to a listed HLS backup at the same resolution if the MP4 transfer fails or stalls.
+
+| Video link | Filename in the **Video download directory** |
+| --- | --- |
+| `https://www.ashemaletube.com/videos/<id>/<slug>/` | `<title> <id> - ashemaletube.mp4` |
+| `https://www.pornhub.com/view_video.php?viewkey=<key>` | `<title> <key> - pornhub.mp4` |
+| `https://spankbang.com/<id>/video/<title>` | `<title> <id> - spankbang.mp4` |
+
+Long titles are shortened to preserve the ID and site name. Existing downloads keep their filenames. When removing a task, choose **Keep downloaded files** because the directory is shared.
+
+The aShemaleTube player can serve an HLS playlist at a URL ending in `.mp4`. UUD uses yt-dlp for HLS. Keep FFmpeg on PATH to remux TS segments into MP4 without re-encoding.
+
+Pornhub and aShemaleTube read the public player data without a browser. If SpankBang requests a browser check, enable **Allow Playwright fallback** and install Chromium with `playwright install chromium`. Complete the prompt in the temporary browser window before the configured request timeout expires. The plugin closes the window when it finishes reading the page.
 
 ### SexTB movie pages
 
@@ -145,7 +161,7 @@ Create one module in `plugins/` containing a `BaseExtractor` subclass. `URLS` en
 
 Prefer dictionaries because they preserve referers and grouping. Do not download media bytes inside the plugin—the core downloader handles streaming, retries, limits, cancellation, and atomic files.
 
-Filenames default to a 120-character limit. SexTB opts into the longer movie limit. Keep IDs and indexes at the start so they survive truncation. The engine also numbers duplicate destinations within a folder (`file.mp4`, `file_2.mp4`).
+Filenames default to a 120-character limit. SexTB, aShemaleTube, Pornhub, and SpankBang opt into the longer movie limit. Reserve space for IDs and indexes so they survive truncation. The engine also numbers duplicate destinations within a folder (`file.mp4`, `file_2.mp4`).
 
 ### Production template
 

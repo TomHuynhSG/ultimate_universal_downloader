@@ -18,10 +18,10 @@ from backend.core.config import get_settings
 from backend.core.paths import MAX_MOVIE_FILENAME_LENGTH, sanitize_component, sanitize_filename
 from backend.core.streams import open_stream
 from backend.plugins.base import BaseExtractor, SourceUnavailable
+from backend.plugins.hls import playlist_variants, read_playlist as _playlist
 
 
 EPISODES = ".episode-list .episode[data-id], .e-servers .episode[data-id]"
-MAX_PLAYLIST_BYTES = 512 * 1024
 SAMPLE_BYTES = 128 * 1024
 SAMPLE_SECONDS = 5
 COMPARABLE_RATE = 0.8
@@ -155,33 +155,8 @@ def _quality_key(height):
 
 
 def _playlist_variant(text):
-    if not text.lstrip("\ufeff \r\n").startswith("#EXTM3U"):
-        return None, None
-    variants = []
-    height = None
-    for line in map(str.strip, text.splitlines()):
-        if line.startswith("#EXT-X-STREAM-INF:"):
-            match = re.search(r"\bRESOLUTION=\d+x(\d{1,4})(?:,|\s|$)", line, re.I)
-            height = int(match[1]) if match else None
-        elif height and line and not line.startswith("#"):
-            if height <= 1080:
-                variants.append((height, line))
-            height = None
+    variants = ((h, uri) for h, uri in playlist_variants(text) if h and h <= 1080)
     return max(variants, key=lambda pair: _quality_key(pair[0]), default=(None, None))
-
-
-async def _playlist(session, url, referer, timeout):
-    async with open_stream(
-        session, "GET", url, headers={"Referer": referer}, timeout=timeout, allow_redirects=False
-    ) as response:
-        if response.status_code != 200:
-            return ""
-        data = bytearray()
-        async for chunk in response.aiter_content():
-            if len(data) + len(chunk) > MAX_PLAYLIST_BYTES:
-                return ""
-            data.extend(chunk)
-    return data.decode("utf-8-sig", errors="replace")
 
 
 async def _sample_urls(session, item, timeout):
