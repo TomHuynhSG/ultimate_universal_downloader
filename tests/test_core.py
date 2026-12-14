@@ -1447,6 +1447,115 @@ class AutoRetryTests(unittest.IsolatedAsyncioTestCase):
     def details(self):
         return json.loads(self.row["details"])
 
+    def video_extractor(self):
+        extractor = SexTBExtractor("https://sextb.net/test")
+        self.manager.plugin_manager.get_extractor = lambda *args, **kwargs: extractor
+        return extractor
+
+    async def test_video_metadata_retry_recovers_with_a_fresh_session(self):
+        extractor = self.video_extractor()
+        items = [{"url": "https://cdn.example/movie.mp4", "type": "video"}]
+        with (
+            patch("backend.core.downloader.METADATA_RETRY_DELAY", 0),
+            patch.object(extractor, "extract", side_effect=[TimeoutError(), items]) as extract,
+        ):
+            await self.run_to_completion()
+        self.assertEqual(extract.await_count, 2)
+        first, second = extract.await_args_list
+        self.assertIsNot(first.args[0], second.args[0])
+        self.assertEqual(self.row["status"], "completed")
+        self.assertEqual(self.details()["_auto_retries"], 0)
+        self.assertEqual(extractor.retry_index, 0)
+
+    async def test_video_metadata_failure_stops_after_second_attempt(self):
+        with (
+            patch("backend.core.downloader.METADATA_RETRY_DELAY", 0),
+            patch.object(self.video_extractor(), "extract", side_effect=[
+                RuntimeError("HTTP 503"), RuntimeError("Second lookup failed"),
+            ]) as extract,
+        ):
+            await self.run_to_completion()
+        self.assertEqual(extract.await_count, 2)
+        self.assertEqual(self.row["status"], "error")
+        self.assertEqual(self.details()["_meta"]["message"], "Second lookup failed")
+        self.assertEqual(self.details()["_auto_retries"], 0)
+        self.assertFalse(list(self.root.iterdir()))
+
+    async def test_video_missing_metadata_retries_and_keeps_unavailable_status(self):
+        with (
+            patch("backend.core.downloader.METADATA_RETRY_DELAY", 0),
+            patch.object(self.video_extractor(), "extract", side_effect=SourceUnavailable(
+                "No player data", retryable=True
+            )) as extract,
+        ):
+            await self.run_to_completion()
+        self.assertEqual(extract.await_count, 2)
+        self.assertEqual(self.row["status"], "failed")
+        self.assertEqual(self.details()["_meta"]["phase"], "unavailable")
+        self.assertEqual(self.details()["_auto_retries"], 0)
+
+    async def test_removed_video_does_not_retry(self):
+        with patch.object(self.video_extractor(), "extract", side_effect=SourceUnavailable("Removed")) as extract:
+            await self.run_to_completion()
+        extract.assert_awaited_once()
+        self.assertEqual(self.row["status"], "failed")
+
+    async def test_invalid_video_url_does_not_retry(self):
+        extractor = self.video_extractor()
+        extractor.url = "https://sextb.net/"
+        with patch.object(extractor, "extract", wraps=extractor.extract) as extract:
+            await self.run_to_completion()
+        extract.assert_awaited_once()
+        self.assertEqual(self.row["status"], "error")
+        self.assertIn("movie page URL", self.details()["_meta"]["message"])
+
+    async def test_empty_video_metadata_waits_for_resume_before_retry(self):
+        paused = asyncio.Event()
+
+        async def lookup(session):
+            if not paused.is_set():
+                self.manager._set_task_paused(self.task_id, True)
+                paused.set()
+                return []
+            return [{"url": "https://cdn.example/movie.mp4", "type": "video"}]
+
+        with (
+            patch("backend.core.downloader.METADATA_RETRY_DELAY", 0),
+            patch.object(self.video_extractor(), "extract", side_effect=lookup) as extract,
+        ):
+            self.manager._enqueue_item((self.task_id, self.url))
+            await asyncio.wait_for(paused.wait(), timeout=2)
+            await asyncio.sleep(0)
+            extract.assert_awaited_once()
+            self.manager._set_task_paused(self.task_id, False)
+            await asyncio.wait_for(self.manager.queue.join(), timeout=2)
+        self.assertEqual(extract.await_count, 2)
+        self.assertEqual(self.row["status"], "completed")
+
+    async def test_cancellation_interrupts_video_metadata_retry_delay(self):
+        failed = asyncio.Event()
+
+        async def lookup(session):
+            failed.set()
+            raise TimeoutError()
+
+        with (
+            patch("backend.core.downloader.METADATA_RETRY_DELAY", 60),
+            patch.object(self.video_extractor(), "extract", side_effect=lookup) as extract,
+        ):
+            self.manager._enqueue_item((self.task_id, self.url))
+            await asyncio.wait_for(failed.wait(), timeout=2)
+            self.assertTrue(await self.manager.cancel_task_and_wait(self.task_id, timeout=1))
+        extract.assert_awaited_once()
+        self.assertFalse(self.manager._cancel_scopes)
+        self.assertFalse(list(self.root.iterdir()))
+
+    async def test_album_network_failure_does_not_retry_metadata(self):
+        with patch.object(AutoRetryExtractor, "extract", side_effect=TimeoutError()) as extract:
+            await self.run_to_completion()
+        extract.assert_awaited_once()
+        self.assertEqual(self.row["status"], "error")
+
     async def test_mixed_album_stays_in_image_directory_even_when_video_is_first(self):
         del self.manager._download_item  # Use the real writer with an offline session.
         items = [

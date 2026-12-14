@@ -17,6 +17,8 @@ Built-in extractors currently cover AllManga, AllPornComic, aShemaleTube, Boyfri
 
 Open **Plugins** and click a plugin name to visit its website in your browser. Each row also lists the URL patterns the plugin accepts.
 
+If a network error or missing player data interrupts a video metadata lookup, UUD waits two seconds and tries once more with a fresh connection. This includes X/Twitter. The task log records the retry, which leaves the download retry count unchanged. Invalid links and confirmed removals stop immediately.
+
 See the [plugin compatibility report](PLUGIN_AUDIT.md) for the sample checks and known limitations. HentaiRead accepts both `hentairead.moe/hentai/<slug>` and direct reader links such as `hentairead.moe/hentai/<slug>/translated/p/1`. EightMuses accepts `comics.8muses.com/porn/album/<path>` and `8muses.io/g/<id>`.
 
 ### aShemaleTube, Boyfriend.tv, Pornhub, and SpankBang video pages
@@ -50,7 +52,7 @@ Small samples include connection startup, so sustained rates can differ. When an
 
 Movies are saved as `[Actress 1, Actress 2] <code> <description>.mp4`. Names appear once in credit order. The plugin omits the prefix when no names are available and shortens unusually long casts at a name boundary to keep the movie code intact. It removes `[Reducing Mosaic]`, `[English Subtitle]`, and `[Uncensored L**ked]` from the title and preserves code suffixes such as `-RM` and `-SUB`.
 
-When the page lists no public sources, the dashboard shows **Source unavailable** and the queue moves on without opening the player. Use **Restart** to check again later. HLS progress uses completed fragments when available, so it can differ slightly from the terminal's byte estimate. The app reserves 100% for the finished file.
+When the page still lists no public sources after the retry, the dashboard shows **Source unavailable** and the queue moves on without opening the player. Use **Restart** to check again later. HLS progress uses completed fragments when available, so it can differ slightly from the terminal's byte estimate. The app reserves 100% for the finished file.
 
 ## Architecture
 

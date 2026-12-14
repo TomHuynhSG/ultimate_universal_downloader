@@ -17,7 +17,7 @@ from playwright.async_api import (
 from backend.core.config import get_settings
 from backend.core.paths import MAX_MOVIE_FILENAME_LENGTH, sanitize_component, sanitize_filename
 from backend.core.streams import open_stream
-from backend.plugins.base import BaseExtractor, SourceUnavailable
+from backend.plugins.base import BaseExtractor, InvalidVideoURL, SourceUnavailable
 from backend.plugins.hls import playlist_variants, read_playlist as _playlist
 
 
@@ -46,7 +46,7 @@ def _movie_slug(url):
         or parsed.username is not None
         or not match
     ):
-        raise ValueError("Use a SexTB movie page URL.")
+        raise InvalidVideoURL("Use a SexTB movie page URL.")
     return match.group(1)
 
 
@@ -315,6 +315,7 @@ async def _movie_candidates(page, session, playlists, timeout, previous=None):
 class SexTBExtractor(BaseExtractor):
     URLS = ["sextb.net"]
     flat_directory = True
+    retry_metadata = True
 
     async def extract(self, session):
         slug = _movie_slug(self.url)
@@ -340,7 +341,7 @@ class SexTBExtractor(BaseExtractor):
         if not sources:
             if soup.select_one(".episode-list .coming-soon"):
                 raise SourceUnavailable("SexTB is updating this movie's links. Try again later.")
-            raise SourceUnavailable("SexTB did not list any public movie sources on this page.")
+            raise SourceUnavailable("SexTB did not list any public movie sources on this page.", retryable=True)
         # Unlisted mirrors keep their page order after the preferred ones.
         order = sorted(
             sources.items(), key=lambda pair: SOURCE_ORDER.get(pair[1].upper(), len(SOURCE_ORDER))
@@ -348,7 +349,7 @@ class SexTBExtractor(BaseExtractor):
         start = self.retry_index % len(order)
         sources = dict(order[start:] + order[:start])
         if not settings.get("use_playwright", True):
-            raise RuntimeError("Enable Playwright fallback in Settings to load the SexTB player.")
+            raise SourceUnavailable("Enable Playwright fallback in Settings to load the SexTB player.")
         candidates = await self._from_player(session, slug, sources, timeout)
         item, *alternatives = await _rank_sources(session, candidates, timeout)
         item["alternatives"] = alternatives
@@ -413,8 +414,10 @@ class SexTBExtractor(BaseExtractor):
             except PlaywrightError as exc:
                 status = f" (HTTP {response.status})" if response else ""
                 if page.is_closed():
-                    raise RuntimeError("SexTB player was closed.") from exc
-                raise SourceUnavailable(f"SexTB public player unavailable{status}. Try again later.") from exc
+                    raise SourceUnavailable("SexTB player was closed.") from exc
+                raise SourceUnavailable(
+                    f"SexTB public player unavailable{status}. Try again later.", retryable=True
+                ) from exc
 
         await load_player()
         failures = []
@@ -457,12 +460,12 @@ class SexTBExtractor(BaseExtractor):
                 failures.append(f"{label} source button unavailable")
             except PlaywrightError as exc:
                 if page.is_closed():
-                    raise RuntimeError("SexTB player was closed.") from exc
+                    raise SourceUnavailable("SexTB player was closed.") from exc
                 reason = str(exc).splitlines()[0]
                 failures.append(f"{label} {re.sub(r'https?://[^ ]+', '[URL]', reason)[:140]}")
             except Exception as exc:
                 if page.is_closed():
-                    raise RuntimeError("SexTB player was closed.") from exc
+                    raise SourceUnavailable("SexTB player was closed.") from exc
                 failures.append(f"{label} {type(exc).__name__}")
             if best and not any(c["url"] == best["url"] for c in candidates):
                 candidates.append({**best, "source": label})
@@ -472,4 +475,5 @@ class SexTBExtractor(BaseExtractor):
         raise _NoPlayableSource(
             "None of the listed SexTB sources provided an accessible video at 1080p or below.",
             detail=", ".join(failures),
+            retryable=True,
         )

@@ -10,7 +10,7 @@ from yt_dlp.utils import js_to_json
 
 from backend.core.config import get_settings
 from backend.core.paths import sanitize_component
-from backend.plugins.base import BaseExtractor, SourceUnavailable
+from backend.plugins.base import BaseExtractor, InvalidVideoURL, SourceUnavailable
 from backend.plugins.video import include_hls_master, media_url, select_video, video_filename
 
 
@@ -30,7 +30,7 @@ def _video_page(url):
         or title.strip() in {"", ".", ".."}
         or re.search(r"[/\\\x00-\x1f]", title)
     ):
-        raise ValueError("Use a SpankBang /<id>/video/<title> link.")
+        raise InvalidVideoURL("Use a SpankBang /<id>/video/<title> link.")
     video_id, slug = match.groups()
     return f"https://spankbang.com/{video_id}/video/{slug}", video_id, title
 
@@ -89,7 +89,7 @@ async def _browser_page(page_url, timeout):
                 raise SourceUnavailable("SpankBang opened a different video.")
             return await page.content()
         except PlaywrightTimeout as exc:
-            raise SourceUnavailable("SpankBang did not load the public player in time.") from exc
+            raise SourceUnavailable("SpankBang did not load the public player in time.", retryable=True) from exc
         finally:
             await browser.close()
 
@@ -97,6 +97,7 @@ async def _browser_page(page_url, timeout):
 class SpankBangExtractor(BaseExtractor):
     URLS = ["spankbang.com"]
     flat_directory = True
+    retry_metadata = True
 
     async def extract(self, session):
         page_url, video_id, slug = _video_page(self.url)
@@ -131,7 +132,7 @@ class SpankBangExtractor(BaseExtractor):
         master = next(_urls(data.get("m3u8"), page_url, ".m3u8"), None)
         await include_hls_master(candidates, session, master, page_url, timeout, MEDIA_DOMAINS)
         if not candidates:
-            raise SourceUnavailable("SpankBang did not list a playable public video.")
+            raise SourceUnavailable("SpankBang did not list a playable public video.", retryable=True)
 
         filename = video_filename(title, video_id, site="spankbang", fallback=slug)
         return [select_video(candidates, page_url, filename)]

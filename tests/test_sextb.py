@@ -315,6 +315,21 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
             page.close.assert_awaited_once()
         browser.close.assert_awaited_once()
 
+    async def test_exhausted_player_retry_does_not_trigger_another_metadata_lookup(self):
+        plugin = SexTBExtractor("https://sextb.net/test")
+        with (
+            patch("plugins.sextb.async_playwright") as playwright,
+            patch.object(plugin, "_select_source", side_effect=_NoPlayableSource("empty", retryable=True)) as select,
+        ):
+            browser = MagicMock()
+            playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=browser)
+            browser.new_page = AsyncMock(return_value=MagicMock())
+            browser.close = AsyncMock()
+            with self.assertRaises(SourceUnavailable) as error:
+                await plugin._from_player(None, "test", {"1": "SW"}, 30)
+        self.assertEqual(select.await_count, 2)
+        self.assertFalse(error.exception.retryable)
+
     async def test_playlist_arriving_during_covered_play_click_is_used(self):
         old_frame = MagicMock()
         frame = MagicMock()

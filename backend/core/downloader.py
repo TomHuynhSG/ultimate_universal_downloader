@@ -31,13 +31,14 @@ from backend.core.paths import (
 )
 from backend.core.streams import open_stream
 from backend.database.models import DownloadTask, SessionLocal
-from backend.plugins.base import SourceUnavailable
+from backend.plugins.base import InvalidVideoURL, SourceUnavailable
 from backend.plugins.manager import PluginManager
 from backend.plugins.utils import resize_runtime_extraction_limit
 
 
 RETRYABLE_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 MAX_AUTO_RETRIES = 2
+METADATA_RETRY_DELAY = 2
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm"}
 KNOWN_EXTENSIONS = VIDEO_EXTENSIONS | {
     ".avif",
@@ -843,6 +844,38 @@ class DownloadManager:
                 await self.task_semaphore.release()
                 self.queue.task_done()
 
+    async def _extract_metadata(self, task_id, extractor, sessions, timeout, logger):
+        """Keep the successful session for media requests. Retry only the lookup."""
+        async def lookup():
+            session = await sessions.enter_async_context(AsyncSession(impersonate="chrome", timeout=timeout))
+            items = await extractor.extract(session)
+            if not isinstance(items, list):
+                items = list(items or [])
+            if not items:
+                raise RuntimeError("Plugin ran successfully but returned no media items")
+            return session, items
+
+        try:
+            return await lookup()
+        except (TransferInterrupted, InvalidVideoURL):
+            raise
+        except Exception as exc:
+            if not getattr(extractor, "retry_metadata", False):
+                raise
+            if isinstance(exc, SourceUnavailable) and not exc.retryable:
+                raise
+            logger.log(
+                f"WARN: Video metadata lookup failed ({type(exc).__name__}). "
+                f"Retrying in {METADATA_RETRY_DELAY}s (attempt 2 of 2)."
+            )
+
+        await sessions.aclose()
+        await asyncio.sleep(METADATA_RETRY_DELAY)
+        await self.task_events[task_id].wait()
+        if self.is_task_cancelled(task_id):
+            raise TransferInterrupted("Task cancelled")
+        return await lookup()
+
     async def _process_single_task(self, task_id, url):
         logger = TaskLogger(task_id)
         await logger.start()
@@ -922,10 +955,12 @@ class DownloadManager:
             logger.log(f"Matched plugin: {extractor.__class__.__name__}")
 
             timeout = get_settings()["request_timeout_seconds"]
-            async with AsyncSession(impersonate="chrome", timeout=timeout) as session:
+            async with AsyncExitStack() as sessions:
                 try:
                     async with self._interruptible(task_id):
-                        extracted_urls = await extractor.extract(session)
+                        session, extracted_urls = await self._extract_metadata(
+                            task_id, extractor, sessions, timeout, logger
+                        )
                 except TransferInterrupted:
                     logger.log("Task cancelled during extraction.")
                     return
@@ -964,9 +999,6 @@ class DownloadManager:
                 if self.is_task_cancelled(task_id) or not snapshot or snapshot["status"] in {"deleted", "cancelled"}:
                     logger.log("Task was deleted during extraction. Aborting before download.")
                     return
-                if not isinstance(extracted_urls, list):
-                    extracted_urls = list(extracted_urls or [])
-
                 for item in extracted_urls:
                     if isinstance(item, dict) and item.get("folder"):
                         item["folder"] = sanitize_component(
@@ -975,9 +1007,6 @@ class DownloadManager:
                 _assign_unique_filenames(extracted_urls)
 
                 total = len(extracted_urls)
-                if total == 0:
-                    raise RuntimeError("Plugin ran successfully but returned no media items")
-
                 progress_details = {
                     "_cancelled": sorted(self.get_cancelled_chapters(task_id)),
                     "_auto_retries": auto_retries,

@@ -9,7 +9,7 @@ from curl_cffi.requests.exceptions import RequestException
 
 from backend.core.config import get_settings
 from backend.core.paths import sanitize_component
-from backend.plugins.base import BaseExtractor, SourceUnavailable
+from backend.plugins.base import BaseExtractor, InvalidVideoURL, SourceUnavailable
 from backend.plugins.video import include_hls_master, media_url, select_video, video_filename
 
 
@@ -29,7 +29,7 @@ def _video_page(url):
         or len(keys) != 1
         or not re.fullmatch(r"[a-zA-Z0-9]{1,32}", keys[0])
     ):
-        raise ValueError("Use a Pornhub view_video.php link with a single viewkey.")
+        raise InvalidVideoURL("Use a Pornhub view_video.php link with a single viewkey.")
     return f"https://www.pornhub.com/view_video.php?viewkey={keys[0]}", keys[0]
 
 
@@ -93,6 +93,7 @@ class PornHubExtractor(BaseExtractor):
     URLS = ["pornhub.com/view_video.php"]
     HOMEPAGE_HOST = "www.pornhub.com"
     flat_directory = True
+    retry_metadata = True
 
     async def extract(self, session):
         page_url, viewkey = _video_page(self.url)
@@ -136,7 +137,7 @@ class PornHubExtractor(BaseExtractor):
         master = next((url for kind, h, url in sources if kind == "hls" and not h), None)
         await include_hls_master(candidates, session, master, page_url, timeout, MEDIA_DOMAINS)
         if not candidates:
-            raise SourceUnavailable("Pornhub did not list a playable public video.")
+            raise SourceUnavailable("Pornhub did not list a playable public video.", retryable=True)
 
         filename = video_filename(title, viewkey, site="pornhub")
         return [select_video(candidates, page_url, filename)]

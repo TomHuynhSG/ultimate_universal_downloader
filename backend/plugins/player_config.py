@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 
 from backend.core.config import get_settings
 from backend.core.paths import sanitize_component
-from backend.plugins.base import BaseExtractor, SourceUnavailable
+from backend.plugins.base import BaseExtractor, InvalidVideoURL, SourceUnavailable
 from backend.plugins.video import include_hls_master, media_url, quality_key, video_filename
 
 
@@ -24,7 +24,7 @@ def _video_page(url, domain, site):
         or parts.port not in {None, 80, 443}
         or not re.fullmatch(r"[\w-]+", slug)
     ):
-        raise ValueError(f"Use a /videos/<id>/<slug>/ link from {site}.")
+        raise InvalidVideoURL(f"Use a /videos/<id>/<slug>/ link from {site}.")
     video_id = match[1]
     return f"https://www.{domain}/videos/{video_id}/{quote(slug, safe='')}/", video_id, slug
 
@@ -65,6 +65,7 @@ class PlayerConfigExtractor(BaseExtractor):
     SITE_NAME: str
     EXTRA_DOMAINS = ()
     flat_directory = True
+    retry_metadata = True
 
     async def extract(self, session):
         site = self.SITE_NAME
@@ -95,7 +96,7 @@ class PlayerConfigExtractor(BaseExtractor):
         await include_hls_master(candidates, session, master, page_url, timeout, domains)
 
         if not candidates:
-            raise SourceUnavailable(f"{site} did not list a playable public video.")
+            raise SourceUnavailable(f"{site} did not list a playable public video.", retryable=True)
         _, item = max(candidates, key=quality_key)
         item["referer"] = page_url
         item["filename"] = video_filename(name, video_id, site=self.DOMAIN.split(".")[0], fallback=slug)

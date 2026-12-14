@@ -2,17 +2,23 @@ import inspect
 import re
 
 
+class InvalidVideoURL(ValueError):
+    """A video link that cannot be fixed by fetching it again."""
+
+
 class SourceUnavailable(RuntimeError):
     """Expected extraction failure with a short message suitable for a task card."""
 
-    def __init__(self, message, *, detail=""):
+    def __init__(self, message, *, detail="", retryable=False):
         super().__init__(message)
         self.detail = detail
+        self.retryable = retryable
 
 
 class BaseExtractor:
     URLS = []
     HOMEPAGE_HOST = None
+    retry_metadata = False
 
     @classmethod
     def homepage(cls):

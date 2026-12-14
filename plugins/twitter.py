@@ -3,7 +3,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from backend.core.paths import MAX_FILENAME_LENGTH, sanitize_component
-from backend.plugins.base import BaseExtractor
+from backend.plugins.base import BaseExtractor, InvalidVideoURL
 
 VIDEO_EXTENSIONS = {".mp4", ".gif", ".webm"}
 VIDEO_TYPES = ("video", "gif")
@@ -62,6 +62,7 @@ class TwitterExtractor(BaseExtractor):
     """
 
     URLS = ["x.com", "twitter.com", "api.vxtwitter.com", "api.fxtwitter.com"]
+    retry_metadata = True
 
     async def _fetch_post(self, session, tweet_id):
         """Return the first mirror's normalized payload, else raise with every failure."""
@@ -90,7 +91,7 @@ class TwitterExtractor(BaseExtractor):
         # Clean URL to get the tweet ID
         m = re.search(r'status/(\d+)', self.url)
         if not m:
-            raise Exception("Invalid X/Twitter URL. Cannot find the status ID.")
+            raise InvalidVideoURL("Invalid X/Twitter URL. Cannot find the status ID.")
 
         tweet_id = m.group(1)
         post = await self._fetch_post(session, tweet_id)
