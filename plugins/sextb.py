@@ -19,7 +19,7 @@ from backend.core.paths import MAX_MOVIE_FILENAME_LENGTH, sanitize_component, sa
 from backend.core.streams import open_stream
 from backend.plugins.base import BaseExtractor, InvalidVideoURL, SourceUnavailable
 from backend.plugins.hls import hls_headers, playlist_variants, read_playlist as _playlist
-from backend.plugins.preview import page_preview
+from backend.plugins.preview import page_preview, parse_page
 
 
 EPISODES = ".episode-list .episode[data-id], .e-servers .episode[data-id]"
@@ -380,6 +380,9 @@ class SexTBExtractor(BaseExtractor):
     flat_directory = True
     retry_metadata = True
 
+    def needs_title_refresh(self, title):
+        return bool(re.fullmatch(r"SexTB - [\w-]+", title or ""))
+
     async def preview(self):
         return await page_preview(f"https://sextb.net/{_movie_slug(self.url)}")
 
@@ -388,18 +391,24 @@ class SexTBExtractor(BaseExtractor):
         page_url = f"https://sextb.net/{slug}"
         settings = get_settings()
         timeout = settings["request_timeout_seconds"]
-        self.title = f"SexTB - {slug}"
+        if self.title == "Unknown Album":
+            self.title = self.preview_title or f"SexTB - {slug}"
         response = await session.get(page_url, timeout=timeout, allow_redirects=False)
         if response.status_code in {404, 410}:
             raise SourceUnavailable("This movie page is unavailable on SexTB. Check the link.")
         if response.status_code != 200:
             raise RuntimeError(f"SexTB movie page returned HTTP {response.status_code}")
         soup = BeautifulSoup(response.text, "html.parser")
+        # Use the same display metadata as the queue. Filename rules strip
+        # edition labels and add cast credits, which belong only on disk.
+        title, poster = parse_page(soup)
         identifier, filename = _movie_name(soup, slug)
-        self.title = sanitize_component(f"SexTB - {identifier}", fallback=slug)
-        poster = soup.select_one('meta[property="og:image"][content]')
+        if title:
+            self.title = " ".join(title.split())
+        elif self.needs_title_refresh(self.title):
+            self.title = f"SexTB - {identifier}"
         if poster:
-            thumbnail = urljoin(page_url, poster["content"])
+            thumbnail = urljoin(page_url, poster)
             if _web_url(thumbnail):
                 self.thumbnail = thumbnail
 

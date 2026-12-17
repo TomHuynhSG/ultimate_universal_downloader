@@ -146,8 +146,40 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         player.assert_awaited_once_with(session, "unh7t5mn", {"11": "F4", "12": "SW", "15": "ST"}, 10)
         self.assertEqual(list(player.await_args.args[2].values()), ["F4", "SW", "ST"])
         self.assertEqual(plugin.thumbnail, "https://sextb.net/poster.jpg")
+        self.assertEqual(plugin.title, "SNOS-234-RM [LTX] Movie")
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["filename"], "SNOS-234-RM [LTX] Movie.mp4")
+
+    async def test_page_title_survives_player_lookup_and_filename_cleanup(self):
+        title = "ABC-123-RM [LTX] [Reducing Mosaic] A Long Title"
+        html = PAGE + f'<meta property="og:title" content="{title}">'
+        plugin = SexTBExtractor("https://sextb.cc/opaque123")
+        session = AsyncMock()
+        session.get.return_value = SimpleNamespace(status_code=200, text=html)
+        seen = []
+
+        async def player(*args):
+            seen.append(plugin.title)
+            return [{"url": "https://example.org/movie.mp4", "height": 720}]
+
+        with patch("backend.plugins.preview.fetch_document", return_value=(
+            "https://sextb.net/opaque123", html.encode()
+        )), patch("plugins.sextb.get_settings", return_value={"request_timeout_seconds": 10}), patch.object(
+            plugin, "_from_player", player
+        ):
+            preview, _ = await plugin.preview()
+            item, = await plugin.extract(session)
+        self.assertEqual((preview, seen, plugin.title), (title, [title], title))
+        self.assertEqual(item["filename"], "ABC-123-RM [LTX] A Long Title.mp4")
+
+    async def test_missing_page_preserves_previous_full_title(self):
+        plugin = SexTBExtractor("https://sextb.net/opaque123")
+        plugin.preview_title = "ABC-123-RM A Long Title"
+        session = AsyncMock()
+        session.get.return_value = SimpleNamespace(status_code=404)
+        with self.assertRaises(SourceUnavailable):
+            await plugin.extract(session)
+        self.assertEqual(plugin.title, plugin.preview_title)
 
     async def test_automatic_retry_starts_with_another_mirror(self):
         plugin = SexTBExtractor("https://sextb.cc/unh7t5mn")

@@ -58,6 +58,8 @@ Pornhub, Boyfriend.tv, and aShemaleTube read the public player data without a br
 
 ### SexTB movie pages
 
+Task cards keep the page title through extraction, pausing, and completion. At startup, UUD checks older paused SexTB cards that show only a code and tries to restore the title from the movie page. The download stays paused. Completed history and saved filenames stay unchanged.
+
 SexTB saves the MP4 directly in the **Video download directory** without creating a movie folder. To remove the task, choose **Keep downloaded files**. Delete the MP4 manually in Explorer if needed. The app protects shared download folders from automatic deletion.
 
 Paste a single `https://sextb.net/<movie-slug>` or `https://sextb.cc/<movie-slug>` link. Both use the movie page and player on `sextb.net`. Enable **Allow Playwright fallback** and install Chromium with `playwright install chromium`. This plugin opens a temporary visible Chromium window for the site's public player. Leave it open during extraction. If the player asks for manual confirmation, use the window before the configured request timeout expires. No browser profile is saved.

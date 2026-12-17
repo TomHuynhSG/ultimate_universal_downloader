@@ -427,17 +427,23 @@ def _task_snapshot(task_id):
         db.close()
 
 
-def _save_preview(task_id, previous_title, fields):
+def _save_preview(task_id, previous_title, fields, *, refresh_status=None):
     # The dispatcher may have started extraction or the user may have
     # removed the task while the network request was in flight.
     with SessionLocal() as db:
-        db.query(DownloadTask).filter(
+        query = db.query(DownloadTask).filter(
             DownloadTask.id == task_id,
-            DownloadTask.status == "pending",
+            DownloadTask.status == (refresh_status or "pending"),
             DownloadTask.title == previous_title,
-            DownloadTask.output_path.is_(None),
-            DownloadTask.thumbnail.is_(None),
-        ).update({**fields, "updated_at": _utcnow()}, synchronize_session=False)
+        )
+        if refresh_status:
+            # Existing tasks already have a cover and an output location.
+            if not fields.get("title"):
+                return
+            fields = {"title": fields["title"]}
+        else:
+            query = query.filter(DownloadTask.output_path.is_(None), DownloadTask.thumbnail.is_(None))
+        query.update({**fields, "updated_at": _utcnow()}, synchronize_session=False)
         db.commit()
 
 
@@ -489,8 +495,9 @@ def _recover_interrupted_tasks():
                 task.title = preview_label(task.url)
             task.updated_at = _utcnow()
             recovered.append((task.id, task.url))
+        paused = db.query(DownloadTask.id, DownloadTask.url).filter(DownloadTask.status == "paused").all()
         db.commit()
-        return recovered
+        return recovered, paused
     finally:
         db.close()
 
@@ -607,12 +614,15 @@ class DownloadManager:
         self.video_host_semaphores = {}
         self.dispatcher_task = asyncio.create_task(self._dispatcher(), name="download-dispatcher")
 
-        recovered = await asyncio.to_thread(_recover_interrupted_tasks)
+        recovered, paused = await asyncio.to_thread(_recover_interrupted_tasks)
         with self._pending_lock:
             recovered.extend(self._pending_before_start)
             self._pending_before_start.clear()
         for item in recovered:
             self._enqueue_item(item)
+        # Paused tasks are eligible for title repairs only. Never dispatch them.
+        self._pending_previews.update(paused)
+        self._start_previews()
 
     async def apply_runtime_settings(self, settings):
         running_loop = asyncio.get_running_loop()
@@ -732,19 +742,25 @@ class DownloadManager:
     async def _preview(self, task_id, url):
         try:
             snapshot = await asyncio.to_thread(_task_snapshot, task_id)
-            if (
-                not snapshot or snapshot["status"] != "pending"
-                or snapshot.get("output_path") or snapshot.get("thumbnail")
-                or snapshot.get("title") != preview_label(url)
-            ):
+            if not snapshot or snapshot["status"] not in {"pending", "paused"}:
                 return
             extractor = self.plugin_manager.get_extractor(url)
             if not extractor:
                 return
+            refresh = extractor.needs_title_refresh(snapshot.get("title"))
+            if not refresh and (
+                snapshot["status"] != "pending"
+                or snapshot.get("output_path") or snapshot.get("thumbnail")
+                or snapshot.get("title") != preview_label(url)
+            ):
+                return
             async with asyncio.timeout(PREVIEW_TIMEOUT):
                 fields = preview_fields(*await extractor.preview())
             if fields:
-                await asyncio.to_thread(_save_preview, task_id, snapshot["title"], fields)
+                await asyncio.to_thread(
+                    _save_preview, task_id, snapshot["title"], fields,
+                    refresh_status=snapshot["status"] if refresh else None,
+                )
         except Exception as exc:
             # Previews never change status, retry counts, or download order.
             logging.getLogger(__name__).debug("Preview skipped for %s (%s)", task_id, type(exc).__name__)
@@ -1152,6 +1168,8 @@ class DownloadManager:
             extractor = self.plugin_manager.get_extractor(url, progress_callback=extraction_progress)
             if not extractor:
                 raise RuntimeError(f"No supported plugin found for {url}")
+            if snapshot.get("title") and snapshot["title"] != preview_label(url):
+                extractor.preview_title = snapshot["title"]
             extractor.retry_index = auto_retries
             logger.log(f"Matched plugin: {extractor.__class__.__name__}")
 

@@ -92,6 +92,36 @@ class QueuePreviewTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.manager.queue.join(), 2)
         self.assertEqual(self.started, [self.first["id"], task["id"]])
 
+    async def test_startup_repairs_only_abbreviated_paused_titles_without_resuming(self):
+        await self.manager.stop()
+        with self.sessions.begin() as db:
+            db.get(DownloadTask, self.first["id"]).status = "completed"
+            for task_id, status, title in [
+                ("old", "paused", "SexTB - ABC-123-RM"),
+                ("full", "paused", "ABC-123-RM A Long Title"),
+                ("finished", "completed", "SexTB - ABC-123-RM"),
+                ("other", "paused", "Example Album"),
+            ]:
+                db.add(DownloadTask(
+                    id=task_id, status=status, title=title, progress=37,
+                    url="https://example.com/album" if task_id == "other" else "https://sextb.cc/opaque123",
+                    thumbnail="https://example.com/original.jpg", output_path="videos",
+                ))
+        self.fetch.return_value = ("https://sextb.net/opaque123", b"""
+            <meta property="og:title" content="ABC-123-RM A Long Title">
+            <meta property="og:image" content="/new.jpg">
+        """)
+        await self.manager.start()
+        await self.wait_for_previews()
+        self.fetch.assert_awaited_once_with("https://sextb.net/opaque123")
+        self.assertEqual(self.started, [self.first["id"]])
+        with self.sessions() as db:
+            row = db.get(DownloadTask, "old")
+            self.assertEqual(row.title, "ABC-123-RM A Long Title")
+            self.assertEqual((row.status, row.progress, row.output_path), ("paused", 37, "videos"))
+            self.assertEqual(row.thumbnail, "https://example.com/original.jpg")
+            self.assertEqual(db.get(DownloadTask, "finished").title, "SexTB - ABC-123-RM")
+
     async def test_preview_limit_and_failures_do_not_block_downloads(self):
         active = peak = 0
         full = asyncio.Event()

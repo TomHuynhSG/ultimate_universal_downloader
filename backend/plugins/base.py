@@ -36,6 +36,7 @@ class BaseExtractor:
         self.url = url
         self.urls = []
         self.title = "Unknown Album"
+        self.preview_title = None
         self.thumbnail = None
         self.retry_index = 0
         self.progress_callback = progress_callback
@@ -46,6 +47,10 @@ class BaseExtractor:
         result = self.progress_callback(payload)
         if inspect.isawaitable(result):
             await result
+
+    def needs_title_refresh(self, title):
+        """Whether an older version saved an abbreviated task title."""
+        return False
 
     async def preview(self):
         """Return a display title and cover without resolving download sources."""

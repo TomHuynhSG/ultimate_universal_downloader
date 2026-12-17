@@ -132,9 +132,9 @@ const TaskCard = memo(function TaskCard({
           />
         )}
         <div style={{ flex: 1, minWidth: 0 }}>
-          <h3 style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '4px' }}>
+          <h3 style={{ display: 'flex', gap: '8px', alignItems: 'baseline', marginBottom: '4px' }}>
             <span style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>#{number}</span>
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{task.title}</span>
+            <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{task.title}</span>
           </h3>
           <a href={task.url} target="_blank" rel="noreferrer" style={{ display: 'block', maxWidth: '100%', color: 'var(--text-muted)', fontSize: '0.8rem' }}>
             {task.url}
