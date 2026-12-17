@@ -87,6 +87,54 @@ class HlsRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.calls[name], 4 if name == "9.ts" else 1)
         self.assert_complete()
 
+    async def test_late_movie_gets_slots_while_first_resumes_its_journal(self):
+        manager = self.manager
+        await manager.global_item_semaphore.resize(4)
+        manager.task_handles["test"] = asyncio.current_task()
+        midway = threading.Event()
+        release = threading.Event()
+        workers = []
+
+        def serve(downloader, request):
+            downloader.params["fixup"] = "never"
+            name = request.url.rsplit("/", 1)[-1]
+            self.calls[name] += 1
+            if name in self.segments:
+                if int(name.split(".")[0]) >= 24 and not release.is_set():
+                    midway.set()
+                    release.wait(5)
+            elif not workers or workers[-1] != downloader.params["concurrent_fragment_downloads"]:
+                workers.append(downloader.params["concurrent_fragment_downloads"])
+            body = self.segments.get(name, self.playlist)
+            return Response(BytesIO(body), request.url, {
+                "Content-Length": str(len(body)),
+                "Content-Type": "video/mp2t" if name in self.segments else "application/vnd.apple.mpegurl",
+            })
+
+        with patch.object(YoutubeDL, "urlopen", serve):
+            first = asyncio.create_task(self.download())
+            try:
+                self.assertTrue(await asyncio.to_thread(midway.wait, 4))
+                self.assertEqual(manager.global_item_semaphore.active, 4)
+                manager.task_handles["late"] = asyncio.current_task()
+                async with asyncio.timeout(5):
+                    # Let the first video's in-flight requests finish after
+                    # the second video has asked for a share of the pool.
+                    asyncio.get_running_loop().call_soon(release.set)
+                    async with manager.download_slot(
+                        self.item["url"], "late", video=True, hls=True
+                    ) as slots:
+                        self.assertEqual(slots, 2)
+                        self.assertEqual(await first, ("success", 48 * 188))
+            finally:
+                release.set()
+                await asyncio.gather(first, return_exceptions=True)
+        self.assertEqual(workers, [4, 2])
+        self.assertEqual(self.calls["0.ts"], 1)
+        self.assertEqual((self.folder / "movie.mp4").read_bytes(), b"".join(self.segments.values()))
+        self.assertEqual(manager.global_item_semaphore.active, 0)
+        self.assertFalse(manager._hls_borrowers)
+
     async def test_plain_text_hls_keeps_player_headers_through_fragment_download(self):
         self.item.update(
             url="https://cdn.example/playlist.txt", height=720, referer="https://player.example/",

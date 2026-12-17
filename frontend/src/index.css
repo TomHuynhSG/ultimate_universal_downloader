@@ -30,6 +30,8 @@ p svg { margin-right: 4px; vertical-align: -2px; }
 .app-header h1 { font-size: 1.4rem; }
 .logo { display: flex; padding: 10px; border-radius: 12px; color: white; background: var(--accent-primary); }
 .task-heading h2 { display: flex; align-items: center; gap: 8px; font-size: 1.15rem; }
+.priority-notice { display: flex; align-items: center; gap: 8px; margin-bottom: 1rem; padding: 10px 14px; color: #fcd38d; background: rgba(245, 158, 11, .08); border: 1px solid rgba(245, 158, 11, .3); border-radius: 8px; }
+.priority-notice svg { flex-shrink: 0; margin: 0; }
 .task-search { position: relative; display: flex; align-items: center; gap: 10px; margin-bottom: 1rem; }
 .task-search > svg { position: absolute; left: 13px; color: var(--text-muted); pointer-events: none; }
 .task-search .input-field { padding-left: 38px; }

@@ -494,6 +494,7 @@ function App() {
     })
   }, [downloads, searchText])
   const visibleDownloads = filteredDownloads.slice(0, visibleCount)
+  const priorityTask = downloads.find((task) => task.priority)
 
   return (
     <div className="container" style={{ padding: '0 2rem 2rem', maxWidth: '1200px', margin: '0 auto', zoom: settings.ui_scale || 1 }}>
@@ -534,6 +535,15 @@ function App() {
             <button className="btn glass-panel danger" onClick={async () => { if (window.confirm('Clear task history? Downloaded files are kept.')) await postAction('/downloads/clear-all') }}><Trash2 size={14} /> Clear all</button>
           </div>
         </div>
+        {priorityTask && (
+          <p className="priority-notice" role="status">
+            <Zap size={16} aria-hidden="true" />
+            <span>
+              <strong>Task #{taskNumbers.get(priorityTask.id)} has priority.</strong>{' '}
+              The queue will resume when it finishes{priorityTask.status === 'downloading' && ' or you pause it'}.
+            </span>
+          </p>
+        )}
         <div className="task-search">
           <Search size={16} />
           <input

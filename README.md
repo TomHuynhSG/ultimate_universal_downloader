@@ -174,7 +174,11 @@ Start with **Balanced** for both. Choose **Gentle** for sites that throttle requ
 
 Each media type has its own per-host budget. If both types use the same hostname, their counts can add up. **Total download slots** limits their combined activity across all hosts. For example, four image downloads with a shared limit of six leave room for two video ranges. A gallery plugin can also impose a smaller cap on its parallel page lookups.
 
-Saving resizes the task, host and shared limits. Active requests finish before usage drops to a lower limit. Each HLS download reserves available slots when yt-dlp starts or resumes. Per-file range and fragment settings apply to new transfers. Request timeouts apply to new items and extraction phases.
+**Active tasks** includes extraction and downloading. The lightning button gives one task priority, pauses the other running tasks and stops the queue from starting new tasks. Finishing or pausing the priority download releases the queue. Tasks you had already paused stay paused.
+
+HLS videos share connection slots across active tasks. With four videos on the same host and six available slots, the first two can use two fragments each and the others can use one each. If a video started alone and a new task needs a slot, the first video can reopen its playlist with fewer workers and resume from its fragment journal. If the shared or host limit is lower than the number of videos, some still have to wait.
+
+Saving resizes the task, host and shared limits. Active requests finish before usage drops to a lower limit. Per-file range and fragment settings apply to new transfers. Request timeouts apply to new items and extraction phases.
 
 Existing Modest, Balanced and Aggressive profiles map to Gentle, Balanced and Fast for both media types. Custom settings keep their image limits and seed the video controls from the previous worker and host values. Existing task counts, total download slots and timeouts stay in place. If the shared limit restricts a profile, Settings shows the effective counts and offers a button to raise the limit.
 

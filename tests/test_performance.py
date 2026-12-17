@@ -2,6 +2,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from contextlib import AsyncExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -102,3 +103,33 @@ class PerformanceSettingsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.manager.global_item_semaphore.active, count)
                 self.assertEqual(self.manager.video_host_semaphores["example.org"].active, count)
             self.assertEqual(self.manager.global_item_semaphore.active, 0)
+
+    async def test_four_active_movies_share_six_slots_even_with_out_of_order_extraction(self):
+        manager = self.manager
+        settings = {**DEFAULT_SETTINGS, "max_concurrent_tasks": 4, "max_global_items": 6}
+        await manager.apply_runtime_settings(settings)
+        url = "https://example.org/movie.m3u8"
+        manager.task_handles = dict.fromkeys("abcd", asyncio.current_task())
+        counts = {}
+        async with asyncio.timeout(2), AsyncExitStack() as stack:
+            for task_id in "dbca":
+                limiter = manager.video_task_limiters[task_id] = ResizableLimiter(6)
+                await stack.enter_async_context(limiter)
+                counts[task_id] = await stack.enter_async_context(
+                    manager.download_slot(url, task_id, video=True, hls=True)
+                )
+            self.assertEqual(counts, {"a": 2, "b": 2, "c": 1, "d": 1})
+            self.assertEqual(manager.global_item_semaphore.active, 6)
+            self.assertEqual(manager.video_host_semaphores["example.org"].active, 6)
+        self.assertEqual(manager.global_item_semaphore.active, 0)
+        self.assertEqual(manager.video_host_semaphores["example.org"].active, 0)
+
+        # Priority is exclusive and a lone video can still use the whole pool.
+        manager.priority_task_id = "c"
+        async with manager.download_slot(url, "c", video=True, hls=True) as count:
+            self.assertEqual(count, 6)
+        manager.priority_task_id = None
+        for task_id in "abc":
+            manager._set_task_paused(task_id, True)
+        async with manager.download_slot(url, "d", video=True, hls=True) as count:
+            self.assertEqual(count, 6)

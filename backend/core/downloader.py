@@ -115,6 +115,10 @@ class TransferInterrupted(RuntimeError):
     """The owning task was paused or cancelled while a transfer was in flight."""
 
 
+class _RebalanceHls(RuntimeError):
+    """Reopen the same playlist with fewer workers for a waiting task."""
+
+
 class ExpiredSource(RuntimeError):
     """The next attempt needs fresh plugin metadata before resuming."""
 
@@ -579,6 +583,7 @@ class DownloadManager:
         self.task_item_limiters = {}
         self.video_task_limiters = {}
         self.video_host_semaphores = {}
+        self._hls_borrowers = {}
         self.video_settings = {}
         self._video_writers = WeakValueDictionary()
         self.item_limit = 1
@@ -955,8 +960,40 @@ class DownloadManager:
         for event in self.task_events.values():
             event.set()
 
+    def _hls_share(self, task_id, host):
+        # Include tasks still extracting so a faster lookup can't reserve the
+        # whole pool. Stable launch order assigns any remainder (6 / 4 => 2,2,1,1).
+        capacity = min(host.limit, self.global_item_semaphore.limit)
+        if task_id == self.priority_task_id or task_id not in self.task_handles:
+            return capacity
+        active = [
+            key for key in self.task_handles
+            if not self.is_task_paused(key) and not self.is_task_cancelled(key)
+        ]
+        if task_id not in active:
+            return 1
+        share, remainder = divmod(capacity, len(active))
+        return max(1, share + (active.index(task_id) < remainder))
+
+    def _request_hls_capacity(self, task_id, host):
+        # A video that started alone can still own every slot. Ask only
+        # oversized transfers on the saturated budget to yield their extras.
+        if not self._hls_borrowers:
+            return
+        shared = self.global_item_semaphore
+        global_full = shared.active >= shared.limit
+        if not global_full and host.active < host.limit:
+            return
+        for signal, (owner, pool, slots) in self._hls_borrowers.items():
+            if owner == task_id or (not global_full and pool is not host):
+                continue
+            if slots > self._hls_share(owner, pool):
+                signal.set()
+
     @asynccontextmanager
-    async def download_slot(self, url, task_id, *, video=False, hls=False, hls_limit=None):
+    async def download_slot(
+        self, url, task_id, *, video=False, hls=False, hls_limit=None, rebalance=None
+    ):
         hostname = (urllib.parse.urlparse(url).hostname or "unknown").lower()
         hosts, limit = self.host_semaphores, self.host_limit
         if video and self.video_settings:
@@ -967,6 +1004,7 @@ class DownloadManager:
             host_semaphore = hosts[hostname] = ResizableLimiter(limit)
         async with AsyncExitStack() as stack:
             async with self._interruptible(task_id):
+                self._request_hls_capacity(task_id, host_semaphore)
                 await stack.enter_async_context(host_semaphore)
                 await stack.enter_async_context(self.global_item_semaphore)
             if not hls or not self.video_settings:
@@ -979,7 +1017,7 @@ class DownloadManager:
             if task_id in self.video_task_limiters:
                 budgets.append(self.video_task_limiters[task_id])
             fragments = 1
-            target = self.video_settings["video_hls_fragments"]
+            target = min(self.video_settings["video_hls_fragments"], self._hls_share(task_id, host_semaphore))
             if hls_limit:
                 target = min(hls_limit, target)
             while fragments < target:
@@ -993,6 +1031,9 @@ class DownloadManager:
                         fragments += 1
                         continue
                 break
+            if rebalance is not None and fragments > 1:
+                self._hls_borrowers[rebalance] = (task_id, host_semaphore, fragments)
+                stack.callback(self._hls_borrowers.pop, rebalance)
             yield fragments
 
     async def _dispatcher(self):
@@ -1679,11 +1720,14 @@ class DownloadManager:
             hls_limit = None
             while True:
                 stopped = threading.Event()
+                rebalance = threading.Event()
 
                 def check_cancelled():
                     if stopped.is_set() or interrupted():
                         stopped.set()
                         raise TransferInterrupted("HLS transfer interrupted")
+                    if rebalance.is_set():
+                        raise _RebalanceHls()
 
                 options = {"check_cancelled": check_cancelled}
                 if height:
@@ -1693,7 +1737,7 @@ class DownloadManager:
                     options["progress_hook"] = _hls_progress_hook(on_progress, watch, logger)
                 try:
                     async with self.download_slot(
-                        url, task_id, video=True, hls=True, hls_limit=hls_limit
+                        url, task_id, video=True, hls=True, hls_limit=hls_limit, rebalance=rebalance
                     ) as fragments:
                         check_cancelled()
                         if isinstance(on_progress, _ByteReporter):
@@ -1708,7 +1752,14 @@ class DownloadManager:
                             stopped.set()
                             await asyncio.gather(transfer, return_exceptions=True)
                             raise
-                    check_cancelled()
+                    if interrupted():
+                        raise TransferInterrupted("HLS transfer interrupted")
+                except _RebalanceHls:
+                    # The old workers have closed their files. Reuse the same
+                    # staging directory and journal without spending a retry.
+                    logger.log("Sharing HLS slots with another task. Resuming from the fragment journal.")
+                    await self.wait_until_runnable(task_id)
+                    continue
                 except HlsRequestError as exc:
                     # Reopen the same playlist once, giving the CDN a break
                     # and returning the reserved slots during the cooldown.
