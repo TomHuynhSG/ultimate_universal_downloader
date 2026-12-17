@@ -21,7 +21,7 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react'
-import { downloadVersions, mergeDownloads } from './downloadSync.js'
+import { addQueuedTask, downloadVersions, mergeDownloads } from './downloadSync.js'
 import PerformanceSettings from './PerformanceSettings.jsx'
 import './index.css'
 
@@ -123,10 +123,12 @@ const TaskCard = memo(function TaskCard({
       <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
         {task.thumbnail && (
           <img
+            key={task.thumbnail}
             loading="lazy"
+            onError={(event) => { event.currentTarget.hidden = true }}
             src={`${API_ROOT}/proxy?url=${encodeURIComponent(task.thumbnail)}&referer=${encodeURIComponent(task.url)}`}
             alt="Thumbnail"
-            style={{ flexShrink: 0, width: '96px', height: '128px', borderRadius: '8px', objectFit: 'cover' }}
+            style={{ flexShrink: 0, width: '160px', maxWidth: '100%', height: '128px', objectFit: 'contain' }}
           />
         )}
         <div style={{ flex: 1, minWidth: 0 }}>
@@ -340,7 +342,10 @@ function App() {
           signal: controller.signal,
         })
         const data = mergeDownloads(previous, await response.json())
-        if (stopped || previous !== downloadsRef.current) return
+        if (stopped || previous !== downloadsRef.current) {
+          delay = 750
+          return
+        }
         if (data !== previous) {
           downloadsRef.current = data
           setDownloads(data)
@@ -374,11 +379,15 @@ function App() {
     if (!targetUrl) return false
     const duplicate = downloadsRef.current.some((task) => task.url === targetUrl)
     if (duplicate && !window.confirm('This URL is already in your tasks. Download it again?')) return false
-    await apiFetch('/downloads', {
+    const response = await apiFetch('/downloads', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: targetUrl }),
     })
+    const task = await response.json()
+    const next = addQueuedTask(downloadsRef.current, task)
+    downloadsRef.current = next
+    setDownloads(next)
     setUrl('')
     return true
   }, [])

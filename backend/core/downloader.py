@@ -4,12 +4,14 @@ import asyncio
 import datetime
 import hashlib
 import json
+import logging
 import os
 import stat
 import tempfile
 import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from weakref import WeakValueDictionary
@@ -39,10 +41,12 @@ from backend.database.models import DownloadTask, SessionLocal
 from backend.plugins.base import InvalidVideoURL, SourceUnavailable
 from backend.plugins.hls import hls_headers
 from backend.plugins.manager import PluginManager
+from backend.plugins.preview import PREVIEW_TIMEOUT, preview_fields, preview_label
 from backend.plugins.utils import resize_runtime_extraction_limit
 
 
 MAX_AUTO_RETRIES = 2
+MAX_PREVIEWS = 3
 METADATA_RETRY_DELAY = 2
 HLS_RESUME_DELAY = 2
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm"}
@@ -423,6 +427,20 @@ def _task_snapshot(task_id):
         db.close()
 
 
+def _save_preview(task_id, previous_title, fields):
+    # The dispatcher may have started extraction or the user may have
+    # removed the task while the network request was in flight.
+    with SessionLocal() as db:
+        db.query(DownloadTask).filter(
+            DownloadTask.id == task_id,
+            DownloadTask.status == "pending",
+            DownloadTask.title == previous_title,
+            DownloadTask.output_path.is_(None),
+            DownloadTask.thumbnail.is_(None),
+        ).update({**fields, "updated_at": _utcnow()}, synchronize_session=False)
+        db.commit()
+
+
 def _update_task(task_id, **fields):
     db = SessionLocal()
     try:
@@ -467,6 +485,8 @@ def _recover_interrupted_tasks():
         recovered = []
         for task in tasks:
             task.status = "pending"
+            if task.title == "Fetching metadata..." and not task.output_path:
+                task.title = preview_label(task.url)
             task.updated_at = _utcnow()
             recovered.append((task.id, task.url))
         db.commit()
@@ -537,6 +557,8 @@ class DownloadManager:
 
     def __init__(self):
         self.queue = asyncio.Queue()
+        self._pending_previews = OrderedDict()
+        self._preview_tasks = {}
         self.plugin_manager = PluginManager()
         self.plugin_manager.load_plugins()
         self.cancelled_chapters = {}
@@ -590,7 +612,7 @@ class DownloadManager:
             recovered.extend(self._pending_before_start)
             self._pending_before_start.clear()
         for item in recovered:
-            self.queue.put_nowait(item)
+            self._enqueue_item(item)
 
     async def apply_runtime_settings(self, settings):
         running_loop = asyncio.get_running_loop()
@@ -659,9 +681,13 @@ class DownloadManager:
     async def stop(self):
         if self.dispatcher_task:
             self.dispatcher_task.cancel()
+        self._pending_previews.clear()
+        previews = list(self._preview_tasks.values())
+        for task in previews:
+            task.cancel()
         for task in list(self.running_tasks):
             task.cancel()
-        await asyncio.gather(*self.running_tasks, return_exceptions=True)
+        await asyncio.gather(*self.running_tasks, *previews, return_exceptions=True)
         if self.dispatcher_task:
             await asyncio.gather(self.dispatcher_task, return_exceptions=True)
         self.running_tasks.clear()
@@ -679,9 +705,49 @@ class DownloadManager:
                 self._pending_before_start.append(item)
 
     def _enqueue_item(self, item):
-        task_id, _url = item
+        task_id, url = item
         self._forget_task(task_id)
         self.queue.put_nowait(item)
+        if task_id not in self._preview_tasks:
+            self._pending_previews[task_id] = url
+            self._start_previews()
+
+    def _start_previews(self):
+        # Keep only a few active lookups even when restoring a large queue.
+        while self._pending_previews and len(self._preview_tasks) < MAX_PREVIEWS:
+            task_id, url = self._pending_previews.popitem(last=False)
+            task = asyncio.create_task(self._preview(task_id, url))
+            self._preview_tasks[task_id] = task
+            task.add_done_callback(lambda _, key=task_id: self._preview_finished(key))
+
+    def _preview_finished(self, task_id):
+        self._preview_tasks.pop(task_id, None)
+        self._start_previews()
+
+    def _cancel_preview(self, task_id):
+        self._pending_previews.pop(task_id, None)
+        if task := self._preview_tasks.get(task_id):
+            task.cancel()
+
+    async def _preview(self, task_id, url):
+        try:
+            snapshot = await asyncio.to_thread(_task_snapshot, task_id)
+            if (
+                not snapshot or snapshot["status"] != "pending"
+                or snapshot.get("output_path") or snapshot.get("thumbnail")
+                or snapshot.get("title") != preview_label(url)
+            ):
+                return
+            extractor = self.plugin_manager.get_extractor(url)
+            if not extractor:
+                return
+            async with asyncio.timeout(PREVIEW_TIMEOUT):
+                fields = preview_fields(*await extractor.preview())
+            if fields:
+                await asyncio.to_thread(_save_preview, task_id, snapshot["title"], fields)
+        except Exception as exc:
+            # Previews never change status, retry counts, or download order.
+            logging.getLogger(__name__).debug("Preview skipped for %s (%s)", task_id, type(exc).__name__)
 
     def _schedule_control(self, callback, *args):
         if self.loop and self.loop.is_running():
@@ -782,6 +848,7 @@ class DownloadManager:
         self._schedule_control(self._cancel_task, task_id)
 
     def _cancel_task(self, task_id):
+        self._cancel_preview(task_id)
         self.cancelled_tasks.add(task_id)
         self.task_events.setdefault(task_id, asyncio.Event()).set()
         for scope in self._cancel_scopes.get(task_id, ()):
@@ -936,6 +1003,7 @@ class DownloadManager:
             self._launch(task_id, url, holds_slot=True)
 
     def _launch(self, task_id, url, holds_slot):
+        self._cancel_preview(task_id)
         task = asyncio.create_task(self._run_queued_task(task_id, url, holds_slot))
         self.running_tasks.add(task)
         self.task_handles[task_id] = task
@@ -1069,10 +1137,16 @@ class DownloadManager:
                         "_auto_retries": auto_retries,
                         "_meta": {**payload, "phase": "extracting"},
                     }
+                    # Long extractions can already know the cover before
+                    # finishing their chapter or player checks.
+                    fields = preview_fields(extractor.title, getattr(extractor, "thumbnail", None))
+                    if fields.get("title") == "Unknown Album":
+                        fields.pop("title")
                     await asyncio.to_thread(
                         _update_task,
                         task_id,
                         details=json.dumps(details),
+                        **fields,
                     )
 
             extractor = self.plugin_manager.get_extractor(url, progress_callback=extraction_progress)
@@ -1165,7 +1239,7 @@ class DownloadManager:
                     # Another task may have been prioritized during extraction.
                     status="paused" if self.is_task_paused(task_id) else "downloading",
                     title=extractor.title,
-                    thumbnail=getattr(extractor, "thumbnail", None),
+                    thumbnail=getattr(extractor, "thumbnail", None) or snapshot["thumbnail"],
                     output_path=str(output_path),
                     details=json.dumps(progress_details),
                 )

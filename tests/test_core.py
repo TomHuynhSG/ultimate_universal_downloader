@@ -1457,6 +1457,30 @@ class AutoRetryTests(unittest.IsolatedAsyncioTestCase):
         self.manager.plugin_manager.get_extractor = lambda *args, **kwargs: extractor
         return extractor
 
+    async def test_progress_publishes_metadata_during_extraction_and_final_title_wins(self):
+        observed = []
+        cover = "https://cdn.example/cover.jpg"
+
+        def plugin(url, progress_callback=None):
+            extractor = SexTBExtractor(url, progress_callback)
+
+            async def extract(session):
+                extractor.title = "Early title"
+                extractor.thumbnail = cover
+                await extractor.report_progress(completed=1, total=2)
+                observed.append((self.row["status"], self.row["title"], self.row["thumbnail"]))
+                extractor.title = "Final title"
+                return [{"url": "https://cdn.example/movie.mp4", "type": "video"}]
+
+            extractor.extract = extract
+            return extractor
+
+        self.manager.plugin_manager.get_extractor = plugin
+        await self.run_to_completion()
+        self.assertEqual(observed, [("extracting", "Early title", cover)])
+        self.assertEqual(self.row["title"], "Final title")
+        self.assertEqual(self.row["status"], "completed")
+
     async def test_video_metadata_retry_recovers_with_a_fresh_session(self):
         extractor = self.video_extractor()
         items = [{"url": "https://cdn.example/movie.mp4", "type": "video"}]

@@ -5,19 +5,14 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup
 
 from backend.plugins.base import BaseExtractor
+from backend.plugins.preview import page_preview, parse_page
 from backend.plugins.utils import bounded_map
 
 
 class EHentaiExtractor(BaseExtractor):
     URLS = ['e-hentai.org']
 
-    async def extract(self, session):
-        # Set nw=1 cookie to bypass adult warning wall
-        session.cookies.set("nw", "1", domain=".e-hentai.org")
-        
-        resp = await session.get(self.url)
-        soup = BeautifulSoup(resp.text, 'html.parser')
-        
+    def _gallery_info(self, soup):
         # 1. Get Title
         title_el = soup.find("h1", id="gn")
         if title_el:
@@ -39,8 +34,23 @@ class EHentaiExtractor(BaseExtractor):
         if thumb and "background:transparent url(" in thumb.get("style", ""):
             m = re.search(r'url\((.*?)\)', thumb.get("style"))
             if m:
-                self.thumbnail = m.group(1)
-                
+                self.thumbnail = m.group(1).strip("'\"")
+        return self.title, self.thumbnail
+
+    async def preview(self):
+        def parse(soup):
+            if soup.select_one("h1#gn"):
+                return self._gallery_info(soup)
+            return parse_page(soup)
+
+        return await page_preview(self.url, parse, cookies={"nw": "1"})
+
+    async def extract(self, session):
+        session.cookies.set("nw", "1", domain=".e-hentai.org")
+        resp = await session.get(self.url)
+        soup = BeautifulSoup(resp.text, 'html.parser')
+        self._gallery_info(soup)
+
         # 3. Get all pagination URLs
         page_links = soup.select("table.ptt td a")
         pages = set([self.url])

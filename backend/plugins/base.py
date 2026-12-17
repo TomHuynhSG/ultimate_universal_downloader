@@ -1,6 +1,8 @@
 import inspect
 import re
 
+from backend.plugins.preview import page_preview
+
 
 class InvalidVideoURL(ValueError):
     """A video link that cannot be fixed by fetching it again."""
@@ -44,6 +46,10 @@ class BaseExtractor:
         result = self.progress_callback(payload)
         if inspect.isawaitable(result):
             await result
+
+    async def preview(self):
+        """Return a display title and cover without resolving download sources."""
+        return await page_preview(self.url)
 
     async def extract(self, session):
         raise NotImplementedError()

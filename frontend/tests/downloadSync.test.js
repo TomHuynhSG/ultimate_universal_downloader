@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { downloadVersions, mergeDownloads } from '../src/downloadSync.js'
+import { addQueuedTask, downloadVersions, mergeDownloads } from '../src/downloadSync.js'
+
+test('new cards appear immediately without replacing a preview that arrived first', () => {
+  const tasks = Array.from({ length: 250 }, (_, id) => ({ id: String(id) }))
+  const task = { id: 'new', status: 'pending', title: 'example.com - sample' }
+  const queued = addQueuedTask(tasks, task)
+  assert.equal(queued[0], task)
+  assert.equal(Object.keys(downloadVersions(queued).versions).length, 250)
+  const preview = { ...task, title: 'Sample album', thumbnail: 'https://example.com/cover.jpg' }
+  const updated = mergeDownloads(queued, { ids: queued.map((row) => row.id), changed: [preview] })
+  assert.equal(addQueuedTask(updated, task), updated)
+  assert.equal(updated[0], preview)
+})
 
 test('unchanged polls preserve the task list and send only versions and priority', () => {
   const tasks = [{ id: 'a', updated_at: '2026-01-01T00:00:00', priority: true, details: {} }]

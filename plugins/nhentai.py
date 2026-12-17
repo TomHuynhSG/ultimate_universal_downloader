@@ -1,62 +1,47 @@
 import json
 import re
 from bs4 import BeautifulSoup
+
 from backend.plugins.base import BaseExtractor
+from backend.plugins.preview import page_preview, parse_page
+
 
 class NHentaiExtractor(BaseExtractor):
-    URLS = ['nhentai.net/g/']
+    URLS = ["nhentai.net/g/"]
+
+    @staticmethod
+    def _gallery(soup):
+        # The page embeds the gallery API response in a SvelteKit script.
+        for script in soup.select('script[type="application/json"][data-url*="/api/v2/galleries/"]'):
+            if body := json.loads(script.string).get("body"):
+                return json.loads(body)
+        return {}
+
+    @staticmethod
+    def _metadata(gallery):
+        titles = gallery.get("title", {})
+        name = titles.get("english") or titles.get("pretty") or titles.get("japanese") or "Unknown nhentai Gallery"
+        artists = [tag["name"] for tag in gallery.get("tags", []) if tag.get("type") == "artist"]
+        suffix = f" by {', '.join(artists)}" if artists else ""
+        title = re.sub(r'[\\/*?:"<>|]', "", f"{name}{suffix} ({gallery.get('id')})").strip()
+        thumb = gallery.get("thumbnail", {}).get("path")
+        return title, f"https://t.nhentai.net/{thumb}" if thumb else None
+
+    async def preview(self):
+        def parse(soup):
+            gallery = self._gallery(soup)
+            return self._metadata(gallery) if gallery else parse_page(soup)
+
+        return await page_preview(self.url, parse)
 
     async def extract(self, session):
-        # Fetch the gallery page
         resp = await session.get(self.url)
-        soup = BeautifulSoup(resp.text, 'html.parser')
-        
-        # nhentai uses SvelteKit and embeds the full gallery JSON in a script tag
-        scripts = soup.find_all('script', type="application/json")
-        
-        media_items = []
-        
-        for script in scripts:
-            if script.has_attr('data-url') and '/api/v2/galleries/' in script['data-url']:
-                data = json.loads(script.string)
-                body_str = data.get('body')
-                if body_str:
-                    gallery = json.loads(body_str)
-                    media_id = gallery.get('media_id')
-                    
-                    # Try to get the English title, fallback to pretty or japanese
-                    title_dict = gallery.get('title', {})
-                    self.title = title_dict.get('english') or title_dict.get('pretty') or title_dict.get('japanese') or 'Unknown nhentai Gallery'
-                    
-                    # Extract artists
-                    artists = [t.get('name') for t in gallery.get('tags', []) if t.get('type') == 'artist']
-                    artist_str = f" by {', '.join(artists)}" if artists else ""
-                    
-                    # Construct full raw title
-                    raw_title = f"{self.title}{artist_str} ({gallery.get('id')})"
-                    
-                    # Clean up the title to avoid invalid characters in folder names
-                    self.title = re.sub(r'[\\/*?:"<>|]', "", raw_title).strip()
-                    
-                    # Extract thumbnail if available
-                    thumb_path = gallery.get('thumbnail', {}).get('path')
-                    if thumb_path:
-                        self.thumbnail = f"https://t.nhentai.net/{thumb_path}"
-                    else:
-                        self.thumbnail = None
-                    
-                    # Extract page URLs
-                    for page in gallery.get('pages', []):
-                        path = page.get('path')
-                        if path:
-                            # Original high-res images are stored on i.nhentai.net
-                            img_url = f"https://i.nhentai.net/{path}"
-                            media_items.append(img_url)
-                    
-                    # Once we successfully parse the gallery script, break out
-                    break
-        
+        gallery = self._gallery(BeautifulSoup(resp.text, "html.parser"))
+        self.title, self.thumbnail = self._metadata(gallery)
+        media_items = [
+            f"https://i.nhentai.net/{page['path']}"
+            for page in gallery.get("pages", []) if page.get("path")
+        ]
         if not media_items:
             raise Exception("Failed to find gallery data in the page HTML. Are you sure this is a valid nhentai gallery URL?")
-            
         return media_items

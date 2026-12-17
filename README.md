@@ -106,6 +106,8 @@ The main components are:
 
 The dashboard sends task IDs, update timestamps and the current priority ID to `POST /api/downloads/sync`. The response includes the ordered IDs of up to 250 tasks and full records for new or changed tasks. Returning to a visible window refreshes the list immediately. The original `GET /api/downloads` endpoint remains available for full listings.
 
+New cards appear immediately with a label from the URL. While a task waits, UUD looks up its title and cover in the background. Up to three lookups run at once, each with an eight-second timeout and a 512 KiB page limit. If the site requires a browser or lacks preview data, the card may keep its initial label until extraction. When a download slot opens, extraction starts immediately and supplies the final metadata.
+
 The thumbnail proxy caches up to 128 images or 64 MiB of image data, whichever limit it reaches first. It shares concurrent requests for the same URL and referer and allows up to six simultaneous thumbnail fetches, separate from media downloads.
 
 ## Installation and Development
@@ -181,6 +183,8 @@ Create one module in `plugins/` containing a `BaseExtractor` subclass. `URLS` en
 The Plugins window links to the HTTPS root of the first host in `URLS`. Set `HOMEPAGE_HOST` on the extractor to choose a different host, such as `www.example.com`.
 
 ### Extractor contract
+
+`BaseExtractor.preview()` reads common page metadata by default. Plugins with a separate metadata API can override this async method and return `(title, thumbnail_url)` using `backend.plugins.preview.fetch_document`. Leave browser launches, chapter enumeration and media resolution to `extract()`.
 
 `extract(self, session)` receives a shared `curl_cffi.requests.AsyncSession`. It must set `self.title`, may set `self.thumbnail` and `self.flat_directory`, and returns media URLs or dictionaries.
 

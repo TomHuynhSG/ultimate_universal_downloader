@@ -9,6 +9,7 @@ from bs4 import BeautifulSoup
 from backend.core.config import get_settings
 from backend.core.paths import sanitize_component
 from backend.plugins.base import BaseExtractor, SourceUnavailable
+from backend.plugins.preview import page_preview, parse_page
 from backend.plugins.utils import bounded_map, deduplicate
 
 
@@ -20,15 +21,8 @@ class EightMusesExtractor(BaseExtractor):
         # Nested albums each have their own worker pool. Share one HTTP limit.
         self._page_slots = asyncio.Semaphore(min(6, get_settings().get("max_extract_concurrency", 6)))
 
-    async def _gallery(self, session, gallery_id):
-        # 8muses.io has a numbered reader and publishes the count in JSON-LD.
-        page_url = f"https://8muses.io/g/{gallery_id}"
-        timeout = get_settings()["request_timeout_seconds"]
-        response = await session.get(page_url, timeout=timeout, allow_redirects=False)
-        if response.status_code != 200:
-            raise SourceUnavailable(f"8Muses gallery returned HTTP {response.status_code}.")
-        soup = BeautifulSoup(response.text, "html.parser")
-        gallery = None
+    @staticmethod
+    def _gallery_info(soup, page_url):
         for script in soup.select('script[type="application/ld+json"]'):
             try:
                 data = json.loads(script.get_text())
@@ -40,7 +34,35 @@ class EightMusesExtractor(BaseExtractor):
                 and entry.get("numberOfPages") and entry.get("url", page_url).rstrip("/") == page_url
             ), None)
             if gallery:
-                break
+                return gallery
+        return None
+
+    async def preview(self):
+        parsed = urllib.parse.urlsplit(self.url)
+        match = re.fullmatch(r"/g/([0-9]+)/?", parsed.path)
+        if parsed.hostname not in {"8muses.io", "www.8muses.io"} or not match:
+            return await super().preview()
+        gallery_id = match[1]
+        page_url = f"https://8muses.io/g/{gallery_id}"
+
+        def parse(soup):
+            gallery = self._gallery_info(soup, page_url)
+            if not gallery:
+                return parse_page(soup)
+            title = gallery.get("name") or gallery.get("headline") or "8Muses"
+            return f"{title} ({gallery_id})", f"https://8muses.io/api/legacy-media/{gallery_id}/1?variant=thumbnail"
+
+        return await page_preview(page_url, parse)
+
+    async def _gallery(self, session, gallery_id):
+        # 8muses.io has a numbered reader and publishes the count in JSON-LD.
+        page_url = f"https://8muses.io/g/{gallery_id}"
+        timeout = get_settings()["request_timeout_seconds"]
+        response = await session.get(page_url, timeout=timeout, allow_redirects=False)
+        if response.status_code != 200:
+            raise SourceUnavailable(f"8Muses gallery returned HTTP {response.status_code}.")
+        soup = BeautifulSoup(response.text, "html.parser")
+        gallery = self._gallery_info(soup, page_url)
         if not gallery or not re.fullmatch(r"[1-9]\d{0,4}", str(gallery["numberOfPages"])):
             raise SourceUnavailable("8Muses did not list the gallery pages.")
 

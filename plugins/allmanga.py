@@ -1,7 +1,9 @@
+import json
 import re
 import urllib.parse
 from backend.core.config import get_settings
 from backend.plugins.base import BaseExtractor, SourceUnavailable
+from backend.plugins.preview import fetch_document
 from backend.plugins.utils import bounded_map
 from playwright.async_api import async_playwright
 
@@ -28,6 +30,18 @@ class AllMangaExtractor(BaseExtractor):
         ):
             return url
         return None
+
+    async def preview(self):
+        match = re.search(r"/(?:manga|read)/([a-zA-Z0-9]+)", self.url)
+        if not match:
+            return None, None
+        _, body = await fetch_document(
+            "https://api.allanime.day/api",
+            payload={"query": '{ manga(_id:"%s") { name thumbnail } }' % match[1]},
+            headers={"Origin": "https://allmanga.to", "Referer": "https://allmanga.to/"},
+        )
+        manga = json.loads(body)["data"]["manga"]
+        return manga.get("name"), self._image_url(manga.get("thumbnail"))
 
     async def extract_single(self, session, manga_id, chapter_string, translation="sub"):
         if translation not in {"sub", "raw"} or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", str(chapter_string)):

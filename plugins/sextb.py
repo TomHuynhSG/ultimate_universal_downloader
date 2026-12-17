@@ -19,6 +19,7 @@ from backend.core.paths import MAX_MOVIE_FILENAME_LENGTH, sanitize_component, sa
 from backend.core.streams import open_stream
 from backend.plugins.base import BaseExtractor, InvalidVideoURL, SourceUnavailable
 from backend.plugins.hls import hls_headers, playlist_variants, read_playlist as _playlist
+from backend.plugins.preview import page_preview
 
 
 EPISODES = ".episode-list .episode[data-id], .e-servers .episode[data-id]"
@@ -378,6 +379,9 @@ class SexTBExtractor(BaseExtractor):
     URLS = list(MOVIE_HOSTS)
     flat_directory = True
     retry_metadata = True
+
+    async def preview(self):
+        return await page_preview(f"https://sextb.net/{_movie_slug(self.url)}")
 
     async def extract(self, session):
         slug = _movie_slug(self.url)

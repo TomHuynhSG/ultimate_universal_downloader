@@ -1,6 +1,5 @@
 import asyncio
 import datetime
-import ipaddress
 import json
 import os
 import re
@@ -24,7 +23,9 @@ from sqlalchemy.orm import Session
 from backend.core.config import DEFAULT_SETTINGS, PERFORMANCE_PRESETS, get_settings, save_settings
 from backend.core.downloader import DownloadManager
 from backend.core.paths import PROJECT_ROOT, resolve_within, sanitize_component, task_output_path
+from backend.core.streams import validate_public_url
 from backend.database.models import DownloadTask, SessionLocal
+from backend.plugins.preview import preview_label
 
 
 router = APIRouter()
@@ -81,7 +82,10 @@ def _safe_output_path(task, *, deleting=False):
         if not any(path.is_relative_to(root) for root in roots):
             raise HTTPException(status_code=400, detail="Stored output path is unsafe")
     else:
-        # Records predating output_path used a single album directory.
+        # Only legacy finished albums can use a title as a directory. A
+        # queued preview could match another task's folder.
+        if task.status not in {"completed", "completed_with_errors"}:
+            raise HTTPException(status_code=409, detail="Task has no output folder yet")
         path = task_output_path(roots[0], task.title)
 
     if deleting:
@@ -127,23 +131,12 @@ def _remove_tree_with_retries(path, *, attempts=5, initial_delay=0.05):
 
 
 async def _validate_proxy_url(raw_url):
-    parsed = urllib.parse.urlparse(raw_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
-        raise HTTPException(status_code=400, detail="Only public HTTP(S) image URLs are allowed")
-    hostname = parsed.hostname.lower()
-    if hostname == "localhost" or hostname.endswith(".localhost"):
-        raise HTTPException(status_code=400, detail="Local proxy targets are not allowed")
     try:
-        addresses = await asyncio.to_thread(
-            socket.getaddrinfo, hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
-        )
+        return await validate_public_url(raw_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except socket.gaierror as exc:
         raise HTTPException(status_code=502, detail="Proxy target could not be resolved") from exc
-    for address in addresses:
-        ip = ipaddress.ip_address(address[4][0])
-        if not ip.is_global:
-            raise HTTPException(status_code=400, detail="Private proxy targets are not allowed")
-    return parsed.geturl()
 
 
 async def _fetch_proxy_image(url, referer):
@@ -256,7 +249,7 @@ def add_download(req: DownloadRequest, db: Session = Depends(get_db)):
     new_task = DownloadTask(
         id=task_id,
         url=str(req.url),
-        title="Fetching metadata...",
+        title=preview_label(str(req.url)),
         status="pending",
         progress=0.0,
         details="{}",
@@ -498,8 +491,7 @@ async def delete_task(
         return {"status": "ok"}
 
     def deletion_path(row):
-        # A pending movie can still have the shared "Fetching metadata..."
-        # placeholder. Only older finished records need a title-based path.
+        # Only older finished records need a title-based path.
         if not delete_files or (not row.output_path and row.status not in {"completed", "completed_with_errors"}):
             return None
         return _safe_output_path(row, deleting=True)

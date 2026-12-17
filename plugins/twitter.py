@@ -1,9 +1,11 @@
+import json
 import re
 from pathlib import Path
 from urllib.parse import urlparse
 
 from backend.core.paths import MAX_FILENAME_LENGTH, sanitize_component
 from backend.plugins.base import BaseExtractor, InvalidVideoURL
+from backend.plugins.preview import fetch_document
 
 VIDEO_EXTENSIONS = {".mp4", ".gif", ".webm"}
 VIDEO_TYPES = ("video", "gif")
@@ -63,6 +65,21 @@ class TwitterExtractor(BaseExtractor):
 
     URLS = ["x.com", "twitter.com", "api.vxtwitter.com", "api.fxtwitter.com"]
     retry_metadata = True
+
+    async def preview(self):
+        match = re.search(r"status/(\d+)", self.url)
+        if not match:
+            return None, None
+        # The post page itself is a JavaScript shell. Read only the first
+        # mirror's post metadata and leave retries and broadcasts to extract().
+        _, template, parse = PROVIDERS[0]
+        _, body = await fetch_document(template.format(tweet_id=match[1]))
+        post = parse(json.loads(body))
+        cover = next((
+            item.get("thumbnail_url") for item in post["media"]
+            if item.get("type") in VIDEO_TYPES
+        ), None)
+        return (f"X.com - {post['user']}" if post["user"] else None), cover
 
     async def _fetch_post(self, session, tweet_id):
         """Return the first mirror's normalized payload, else raise with every failure."""

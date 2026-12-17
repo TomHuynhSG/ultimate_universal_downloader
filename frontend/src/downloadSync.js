@@ -1,3 +1,9 @@
+export function addQueuedTask(tasks, task) {
+  // A poll may already have returned a newer version of this card.
+  if (tasks.some((current) => current.id === task.id)) return tasks
+  return [task, ...tasks].slice(0, 250)
+}
+
 export function downloadVersions(tasks) {
   return {
     versions: Object.fromEntries(tasks.map((task) => [task.id, task.updated_at])),
