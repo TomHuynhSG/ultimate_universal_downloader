@@ -63,7 +63,13 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(manager.get_extractor(url).__class__.__name__, "SexTBExtractor")
             self.assertEqual(_movie_slug(url), slug)
         self.assertIsNone(manager.get_extractor("https://notsextb.net/test"))
-        for url in ("https://sextb.net/", "https://sextb.net/../test", "https://sextb.net.example.org/a"):
+        for url in ("https://sextb.cc/finh-077-rm", "https://www.sextb.cc/e/finh-077-rm?ref=test"):
+            self.assertEqual(manager.get_extractor(url).__class__.__name__, "SexTBExtractor")
+            self.assertEqual(_movie_slug(url), "finh-077-rm")
+        for url in (
+            "https://sextb.net/", "https://sextb.net/../test", "https://sextb.net.example.org/a",
+            "https://sextb.cc.example.org/a", "https://user@sextb.cc/test", "https://sextb.cc:123/a",
+        ):
             with self.assertRaises(ValueError):
                 _movie_slug(url)
 
@@ -99,11 +105,12 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
                 yield {"url": f"https://example.org/{label}.mp4", "height": height}
             raise TimeoutError()
 
-        order = ["SW", "FL", "ST", "DD", "F4"]
+        order = ["F4", "SW", "FL", "ST", "DD"]
         cases = [
             ({"SW": [1080], "FL": [720], "ST": [720]}, "FL", 720, order),
             ({"SW": [480, 720], "FL": [720]}, "SW", 720, order),
             ({"SW": [1080], "DD": [480], "F4": [720]}, "F4", 720, order),
+            ({"SW": [720], "FL": [720], "F4": [720]}, "F4", 720, order),
             ({"SW": [480], "ST": [1080], "DD": [1080]}, "ST", 1080, order),
             ({"SW": [360], "FL": [480], "DD": [480]}, "FL", 480, order),
         ]
@@ -137,13 +144,13 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         ) as player:
             result = await plugin.extract(session)
         player.assert_awaited_once_with(session, "unh7t5mn", {"11": "F4", "12": "SW", "15": "ST"}, 10)
-        self.assertEqual(list(player.await_args.args[2].values()), ["SW", "ST", "F4"])
+        self.assertEqual(list(player.await_args.args[2].values()), ["F4", "SW", "ST"])
         self.assertEqual(plugin.thumbnail, "https://sextb.net/poster.jpg")
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["filename"], "SNOS-234-RM [LTX] Movie.mp4")
 
     async def test_automatic_retry_starts_with_another_mirror(self):
-        plugin = SexTBExtractor("https://sextb.net/unh7t5mn")
+        plugin = SexTBExtractor("https://sextb.cc/unh7t5mn")
         plugin.retry_index = 1
         session = AsyncMock()
         session.get.return_value = SimpleNamespace(status_code=200, text=PAGE)
@@ -152,7 +159,8 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
             plugin, "_from_player", return_value=[{"url": "https://example.org/movie.mp4", "height": 480}]
         ) as player:
             items = await plugin.extract(session)
-        self.assertEqual(list(player.await_args.args[2].values()), ["ST", "F4", "SW"])
+        session.get.assert_awaited_once_with("https://sextb.net/unh7t5mn", timeout=10, allow_redirects=False)
+        self.assertEqual(list(player.await_args.args[2].values()), ["SW", "ST", "F4"])
         self.assertEqual(items[0]["filename"], "SNOS-234-RM [LTX] Movie.mp4")
 
     def test_only_specified_edition_labels_are_removed_anywhere_in_title(self):
@@ -293,7 +301,7 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_empty_player_retries_primary_sources_once_in_fresh_context(self):
         plugin = SexTBExtractor("https://sextb.net/test")
-        sources = {"1": "SW", "2": "FL", "3": "F4"}
+        sources = {"1": "SW", "2": "FL", "3": "F4", "4": "DD"}
         with (
             patch("plugins.sextb.async_playwright") as playwright,
             patch.object(plugin, "_select_source") as select,
@@ -310,7 +318,9 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
             result = await plugin._from_player(None, "test", sources, 30)
         self.assertEqual(result, [{"source": "SW"}])
         self.assertEqual(select.await_args_list[0].args, (pages[0], None, "test", sources, 30))
-        self.assertEqual(select.await_args_list[1].args, (pages[1], None, "test", {"1": "SW", "2": "FL"}, 18))
+        self.assertEqual(select.await_args_list[1].args, (
+            pages[1], None, "test", {"1": "SW", "2": "FL", "3": "F4"}, 18
+        ))
         for page in pages:
             page.close.assert_awaited_once()
         browser.close.assert_awaited_once()
@@ -339,10 +349,15 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         play = frame.locator.return_value.first
         play.is_visible = AsyncMock(return_value=True)
         master = "https://example.org/master.m3u8"
-        playlists = [(old_frame, "https://example.org/old.m3u8")]
+        request = AsyncMock()
+        request.all_headers.return_value = {
+            "referer": "https://example.org/", "origin": "https://example.org",
+            "user-agent": "Media client", "cookie": "ignored", "authorization": "ignored",
+        }
+        playlists = [(old_frame, "https://example.org/old.m3u8", None)]
 
         async def covered_button(**kwargs):
-            playlists.append((frame, master))
+            playlists.append((frame, master, request))
             raise PlaywrightTimeout("overlay intercepts pointer events")
 
         play.click = AsyncMock(side_effect=covered_button)
@@ -359,7 +374,37 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, item)
         old_frame.locator.assert_not_called()
         play.click.assert_awaited_once()
-        probe.assert_awaited_once_with(None, master, frame.url, 10)
+        self.assertIn("button.player-start", frame.locator.call_args.args[0])
+        probe.assert_awaited_once_with(
+            None, master, "https://example.org/", 10,
+            player_headers={"Origin": "https://example.org", "User-Agent": "Media client"},
+        )
+
+    async def test_player_accepts_plain_text_master_but_ignores_unrelated_text(self):
+        plugin = SexTBExtractor("https://sextb.net/test")
+        page = MagicMock()
+        page.goto = AsyncMock()
+        button = page.locator.return_value.first
+        button.wait_for = AsyncMock()
+        button.count = AsyncMock(return_value=1)
+        button.get_attribute = AsyncMock(return_value="episode active")
+        frame = MagicMock()
+        request = AsyncMock()
+        master = "https://cdn.example/movie/playlist.txt?expires=123"
+
+        async def candidates(page, session, playlists, timeout, previous):
+            observe = page.on.call_args.args[1]
+            for url in ("https://cdn.example/file.txt", master):
+                observe(SimpleNamespace(
+                    status=200, url=url, frame=frame, request=request, from_service_worker=False,
+                    headers={"content-type": "text/plain; charset=utf-8"},
+                ))
+            self.assertEqual(playlists, [(frame, master, request)])
+            yield {"url": master, "type": "hls", "height": 720}
+
+        with patch("plugins.sextb._movie_candidates", candidates):
+            items = await plugin._select_source(page, None, "test", {"1": "F4"}, 10)
+        self.assertEqual(items[0]["source"], "F4")
 
     async def test_probe_checks_public_master_and_preserves_referer(self):
         async def chunks():

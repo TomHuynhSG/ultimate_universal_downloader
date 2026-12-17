@@ -1,4 +1,4 @@
-"""Select a public SexTB movie by resolution, sampled speed and mirror preference."""
+"""Select a public SexTB movie by media validity, resolution and mirror preference."""
 
 import asyncio
 import ipaddress
@@ -18,7 +18,7 @@ from backend.core.config import get_settings
 from backend.core.paths import MAX_MOVIE_FILENAME_LENGTH, sanitize_component, sanitize_filename
 from backend.core.streams import open_stream
 from backend.plugins.base import BaseExtractor, InvalidVideoURL, SourceUnavailable
-from backend.plugins.hls import playlist_variants, read_playlist as _playlist
+from backend.plugins.hls import hls_headers, playlist_variants, read_playlist as _playlist
 
 
 EPISODES = ".episode-list .episode[data-id], .e-servers .episode[data-id]"
@@ -26,8 +26,9 @@ SAMPLE_BYTES = 128 * 1024
 SAMPLE_SECONDS = 5
 COMPARABLE_RATE = 0.8
 PLAY_GRACE_SECONDS = 1.5
-SOURCE_ORDER = {"SW": 0, "FL": 1, "ST": 2, "DD": 3}
-PRIMARY_SOURCES = {"SW", "FL"}
+SOURCE_ORDER = {"F4": 0, "SW": 1, "FL": 2, "ST": 3, "DD": 4}
+PRIMARY_SOURCES = {"SW", "FL", "F4"}
+MOVIE_HOSTS = ("sextb.net", "sextb.cc")
 EDITION_LABELS = re.compile(
     r"\[\s*(?:Reducing\s+Mosaic|English\s+Subtitle|Uncensored\s+L\*\*ked)\s*\]", re.I
 )
@@ -37,13 +38,17 @@ class _NoPlayableSource(SourceUnavailable):
     """The player loaded, but none of the listed mirrors returned a stream."""
 
 
+class _InvalidSegment(Exception):
+    """A mirror returned a placeholder in place of an HLS segment."""
+
+
 def _movie_slug(url):
     parsed = urlsplit(url)
     match = re.fullmatch(r"/(?:e/)?([a-zA-Z0-9_-]+)/?", parsed.path)
     if (
         parsed.scheme not in {"http", "https"}
-        or parsed.hostname not in {"sextb.net", "www.sextb.net"}
-        or parsed.username is not None
+        or (parsed.hostname or "").removeprefix("www.") not in MOVIE_HOSTS
+        or not _web_url(url)
         or not match
     ):
         raise InvalidVideoURL("Use a SexTB movie page URL.")
@@ -165,7 +170,9 @@ async def _sample_urls(session, item, timeout):
     variant = item.get("_variant_url")
     if not variant or not await _public_media(variant):
         return []
-    playlist = await _playlist(session, variant, item["referer"], timeout)
+    playlist = await _playlist(
+        session, variant, item["referer"], timeout, player_headers=item.get("player_headers")
+    )
     if not playlist.startswith("#EXTM3U"):
         return []
     # The opening segment can be cached and much faster than the rest.
@@ -175,6 +182,17 @@ async def _sample_urls(session, item, timeout):
     return list(dict.fromkeys(urljoin(variant, line) for line in (segments[0], segments[len(segments) // 2])))
 
 
+def _media_prefix(sample):
+    """Recognize MPEG-TS packet boundaries or an ISO BMFF box in a bounded sample."""
+    if len(sample) >= 3 * 188 and sample[0] == sample[188] == sample[376] == 0x47:
+        return True
+    return (
+        len(sample) >= 16
+        and 8 <= int.from_bytes(sample[:4], "big") <= len(sample)
+        and sample[4:8] in (b"ftyp", b"styp", b"sidx", b"moof", b"emsg")
+    )
+
+
 async def _sample_rate(session, item, timeout):
     """Time bounded media prefixes in memory under one transfer deadline."""
     received = 0
@@ -182,7 +200,8 @@ async def _sample_rate(session, item, timeout):
     try:
         async with asyncio.timeout(min(timeout, SAMPLE_SECONDS)):
             urls = await _sample_urls(session, item, timeout)
-        headers = {"Referer": item["referer"], "Range": f"bytes=0-{SAMPLE_BYTES - 1}"}
+        headers = hls_headers(item["referer"], item.get("player_headers"))
+        headers["Range"] = f"bytes=0-{SAMPLE_BYTES - 1}"
         started = loop.time()
         async with asyncio.timeout(min(timeout, SAMPLE_SECONDS)):
             for url in urls:
@@ -196,41 +215,72 @@ async def _sample_rate(session, item, timeout):
                         ("text/html", "application/json")
                     ):
                         return None
-                    remaining = SAMPLE_BYTES
+                    sample = bytearray()
                     async for chunk in response.aiter_content():
-                        count = min(len(chunk), remaining)
-                        received += count
-                        remaining -= count
-                        if not remaining:
+                        sample.extend(chunk[:SAMPLE_BYTES - len(sample)])
+                        if len(sample) == SAMPLE_BYTES:
                             break
+                    # F4 labels MPEG-TS as image/png. Some other mirrors
+                    # prepend a PNG to the packets or send just that PNG.
+                    if sample.startswith(b"\x89PNG\r\n\x1a\n"):
+                        end = sample.find(b"IEND\xae\x42\x60\x82")
+                        if end < 0 or not _media_prefix(sample[end + 8:]):
+                            raise _InvalidSegment
+                        item["fallback_only"] = True
+                    elif not _media_prefix(sample):
+                        # An opaque or encrypted segment can still work in
+                        # yt-dlp, but its byte count cannot verify the mirror.
+                        return None
+                    received += len(sample)
+    except _InvalidSegment:
+        raise
     except Exception:
-        # Some otherwise usable servers reject ranges or cut a sample short.
-        if not received:
-            return None
+        # An interrupted second sample shouldn't promote a fast first one.
+        return None
     return int(received / max(loop.time() - started, 0.001)) if received else None
 
 
 async def _rank_sources(session, candidates, timeout):
     """Sample serially so mirrors do not compete for the same connection."""
-    for item in candidates:
-        if len(candidates) > 1:
-            item["sample_bps"] = await _sample_rate(session, item, timeout)
+    pending = []
+    verified_height = None
+    for item in sorted(candidates, key=lambda c: _quality_key(c["height"]), reverse=True):
+        if verified_height and item["height"] != verified_height:
+            break
+        if len(candidates) > 1 or item.get("type") == "hls":
+            try:
+                item["sample_bps"] = await _sample_rate(session, item, timeout)
+            except _InvalidSegment:
+                continue
+            if not item["sample_bps"]:
+                item["fallback_only"] = True
+            if not item.get("fallback_only"):
+                verified_height = item["height"]
         item.pop("_variant_url", None)
-    if len(candidates) <= 1:
-        return candidates
+        pending.append(item)
+    if not pending:
+        raise SourceUnavailable("SexTB mirrors returned placeholder images instead of video. Try again later.")
+    # Keep alternatives at the same resolution. Prefer a confirmed stream
+    # over a higher-priority resolution that only advertised a playlist.
+    height = verified_height or next(
+        (item["height"] for item in pending if item.get("sample_bps")), pending[0]["height"]
+    )
+    pending = [item for item in pending if item["height"] == height]
     ranked = []
-    pending = list(candidates)
     while pending:
-        fastest = max(item["sample_bps"] or 0 for item in pending)
+        # F4 sustained a full transfer even when other mirrors sampled faster.
+        verified = [c for c in pending if not c.get("fallback_only")]
+        pool = [c for c in verified if c.get("source", "").upper() == "F4"] or verified or pending
+        fastest = max(item.get("sample_bps") or 0 for item in pool)
         selected = next(
-            item for item in pending if (item["sample_bps"] or 0) >= fastest * COMPARABLE_RATE
+            item for item in pool if (item.get("sample_bps") or 0) >= fastest * COMPARABLE_RATE
         )
         pending.remove(selected)
         ranked.append(selected)
     return ranked
 
 
-async def _probe(session, url, referer, timeout, *, mp4_height=None):
+async def _probe(session, url, referer, timeout, *, mp4_height=None, player_headers=None):
     """Check that the core can access this rendition without browser state."""
     if not await _public_media(url) or not _web_url(referer):
         return None
@@ -244,7 +294,11 @@ async def _probe(session, url, referer, timeout, *, mp4_height=None):
             return {**item, "height": mp4_height}
         return None
 
-    height, variant = _playlist_variant(await _playlist(session, url, referer, timeout))
+    if player_headers:
+        item["player_headers"] = player_headers
+    height, variant = _playlist_variant(
+        await _playlist(session, url, referer, timeout, player_headers=player_headers)
+    )
     if height:
         return {**item, "type": "hls", "height": height, "_variant_url": urljoin(url, variant)}
     return None
@@ -270,11 +324,19 @@ async def _movie_candidates(page, session, playlists, timeout, previous=None):
         # visible for several seconds after the new button has been clicked.
         if frame and frame != previous and not frame.is_detached() and _web_url(frame.url):
             play_after.setdefault(frame, loop.time() + PLAY_GRACE_SECONDS)
-            for owner, url in list(playlists):
+            for owner, url, request in list(playlists):
                 if owner != frame or url in tried:
                     continue
                 tried.add(url)
-                item = await _probe(session, url, frame.url, timeout)
+                # Chromium can omit Origin from request.headers. Retain only
+                # these playback fields, never browser cookies or credentials.
+                request_headers = await request.all_headers()
+                referer = request_headers.get("referer") or frame.url
+                player_headers = {
+                    name: request_headers[name.lower()]
+                    for name in ("User-Agent", "Origin") if name.lower() in request_headers
+                }
+                item = await _probe(session, url, referer, timeout, player_headers=player_headers)
                 if item:
                     yield item
 
@@ -298,7 +360,7 @@ async def _movie_candidates(page, session, playlists, timeout, previous=None):
                 # covered. Never discard those responses on an optional click.
                 if loop.time() >= play_after[frame]:
                     play = frame.locator(
-                        ".vjs-big-play-button, .jw-display-icon-display, "
+                        "button.player-start, .vjs-big-play-button, .jw-display-icon-display, "
                         "button[aria-label='Play'], .plyr__control--overlaid"
                     ).first
                     if await play.is_visible():
@@ -313,7 +375,7 @@ async def _movie_candidates(page, session, playlists, timeout, previous=None):
 
 
 class SexTBExtractor(BaseExtractor):
-    URLS = ["sextb.net"]
+    URLS = list(MOVIE_HOSTS)
     flat_directory = True
     retry_metadata = True
 
@@ -376,7 +438,7 @@ class SexTBExtractor(BaseExtractor):
                     return await check_mirrors(sources, timeout)
                 except _NoPlayableSource as first:
                     # Switching embeds can leave a player unresponsive. Give
-                    # the two most reliable providers one fresh context.
+                    # the primary providers one fresh context.
                     retry = {k: v for k, v in sources.items() if v.upper() in PRIMARY_SOURCES}
                     if not retry:
                         raise
@@ -394,11 +456,15 @@ class SexTBExtractor(BaseExtractor):
         def observe(response):
             if response.status != 200 or len(playlists) >= 24 or response.from_service_worker:
                 return
+            path = urlsplit(response.url).path.lower()
+            content_type = response.headers.get("content-type", "").lower()
+            # F4 serves its HLS master as plain text. _probe still checks
+            # the playlist signature and resolution before accepting it.
             if (
-                ".m3u8" in urlsplit(response.url).path.lower()
-                or "mpegurl" in response.headers.get("content-type", "").lower()
+                ".m3u8" in path or "mpegurl" in content_type
+                or (path.endswith("/playlist.txt") and content_type.startswith("text/plain"))
             ):
-                playlists.append((response.frame, response.url))
+                playlists.append((response.frame, response.url, response.request))
 
         page.on("response", observe)
 
@@ -470,8 +536,7 @@ class SexTBExtractor(BaseExtractor):
             if best and not any(c["url"] == best["url"] for c in candidates):
                 candidates.append({**best, "source": label})
         if candidates:
-            height = max((item["height"] for item in candidates), key=_quality_key)
-            return [item for item in candidates if item["height"] == height]
+            return candidates
         raise _NoPlayableSource(
             "None of the listed SexTB sources provided an accessible video at 1080p or below.",
             detail=", ".join(failures),

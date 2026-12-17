@@ -37,6 +37,7 @@ from backend.core.ranges import RangeUnsupported, VideoRanges
 from backend.core.streams import RETRYABLE_STATUSES, open_stream, retry_delay
 from backend.database.models import DownloadTask, SessionLocal
 from backend.plugins.base import InvalidVideoURL, SourceUnavailable
+from backend.plugins.hls import hls_headers
 from backend.plugins.manager import PluginManager
 from backend.plugins.utils import resize_runtime_extraction_limit
 
@@ -1464,6 +1465,8 @@ class DownloadManager:
                 continue
             rate = mirror.get("sample_bps")
             speed = f"{rate / 1024:.1f} KiB/s" if rate else "unmeasured"
+            if mirror.get("fallback_only"):
+                speed += " (fallback only)"
             logger.log(f"Sample: {mirror['source']} {mirror['height']}p, {speed}")
         for position, mirror in enumerate(mirrors):
             if self.is_task_cancelled(task_id):
@@ -1479,6 +1482,7 @@ class DownloadManager:
                 result = await self._download_single(
                     session, task_id, task_url, output_path, index, candidate, logger,
                     on_progress, has_backup=has_backup,
+                    switch_on_slow=has_backup and not mirrors[position + 1].get("fallback_only"),
                 )
             except SlowMirror as exc:
                 logger.log(f"WARN: {mirror['source']} too slow ({exc}).")
@@ -1500,13 +1504,13 @@ class DownloadManager:
 
     async def _download_ranges(
         self, session, task_id, url, headers, timeout, part_path, plan, window,
-        interrupted, on_progress, has_backup, attempt, checkpoint,
+        interrupted, on_progress, switch_on_slow, attempt, checkpoint,
     ):
         offset = await asyncio.to_thread(_file_size, part_path)
         if offset != checkpoint.offset:
             raise RangeUnsupported("partial length changed")
         received = offset
-        watch = MirrorWatch() if has_backup else None
+        watch = MirrorWatch() if switch_on_slow else None
         if on_progress:
             on_progress(offset, plan.total)
 
@@ -1574,7 +1578,7 @@ class DownloadManager:
         return self.task_item_limiters.get(task_id)
 
     async def _download_hls_item(
-        self, task_id, url, headers, file_path, height, interrupted, on_progress, has_backup, logger,
+        self, task_id, url, headers, file_path, height, interrupted, on_progress, switch_on_slow, logger,
     ):
         # Keep yt-dlp's fragment journal for pauses and same-source recovery. Never
         # reuse a playlist's fragment numbers for a different rendition.
@@ -1592,8 +1596,8 @@ class DownloadManager:
                 options = {"check_cancelled": check_cancelled}
                 if height:
                     options["height"] = height
-                if on_progress or has_backup:
-                    watch = MirrorWatch() if has_backup else None
+                if on_progress or switch_on_slow:
+                    watch = MirrorWatch() if switch_on_slow else None
                     options["progress_hook"] = _hls_progress_hook(on_progress, watch, logger)
                 try:
                     async with self.download_slot(
@@ -1653,6 +1657,7 @@ class DownloadManager:
         on_progress=None,
         *,
         has_backup=False,
+        switch_on_slow=False,
     ):
         await self.wait_until_runnable(task_id)
         if self.is_task_cancelled(task_id):
@@ -1687,6 +1692,8 @@ class DownloadManager:
 
         referer = item.get("referer") if isinstance(item, dict) else None
         headers = {"Referer": referer or task_url}
+        if is_hls and isinstance(item, dict):
+            headers = hls_headers(referer or task_url, item.get("player_headers"))
         timeout = get_settings()["request_timeout_seconds"]
 
         def interrupted():
@@ -1732,13 +1739,13 @@ class DownloadManager:
                     return await self._download_hls_item(
                         task_id, image_url, headers, file_path,
                         item.get("height") if isinstance(item, dict) else None,
-                        interrupted, on_progress, has_backup, logger,
+                        interrupted, on_progress, switch_on_slow, logger,
                     )
 
                 if plan:
                     await self._download_ranges(
                         session, task_id, image_url, headers, timeout, part_path, plan,
-                        window, interrupted, on_progress, has_backup, attempt, checkpoint,
+                        window, interrupted, on_progress, switch_on_slow, attempt, checkpoint,
                     )
                     if interrupted():
                         raise TransferInterrupted("after video ranges")
@@ -1849,8 +1856,8 @@ class DownloadManager:
                         async for chunk in _watched_chunks(
                             response,
                             self.stall_timeout,
-                            MIRROR_SPEED_WINDOW if has_backup else self.low_speed_window,
-                            MIRROR_MIN_RATE if has_backup else self.low_speed_rate,
+                            MIRROR_SPEED_WINDOW if switch_on_slow else self.low_speed_window,
+                            MIRROR_MIN_RATE if switch_on_slow else self.low_speed_rate,
                             interrupted=interrupted,
                         ):
                             if self.is_task_cancelled(task_id) or self.is_chapter_cancelled(task_id, folder_name):
@@ -1974,7 +1981,7 @@ class DownloadManager:
                 await self.wait_until_runnable(task_id)
                 continue
             except StalledTransfer as exc:
-                if has_backup:
+                if switch_on_slow:
                     await discard_partial()
                     raise SlowMirror(str(exc)) from exc
                 if exc.received and free_reconnects < MAX_FREE_RECONNECTS:

@@ -8,9 +8,20 @@ from backend.core.streams import open_stream
 MAX_PLAYLIST_BYTES = 512 * 1024
 
 
-async def read_playlist(session, url, referer, timeout):
+def hls_headers(referer, player_headers=None):
+    """Only forward non-secret playback headers to playlists and fragments."""
+    headers = {"Referer": referer}
+    for name in ("Origin", "User-Agent"):
+        value = (player_headers or {}).get(name)
+        if value and "\r" not in value and "\n" not in value:
+            headers[name] = value
+    return headers
+
+
+async def read_playlist(session, url, referer, timeout, *, player_headers=None):
     async with open_stream(
-        session, "GET", url, headers={"Referer": referer}, timeout=timeout, allow_redirects=False
+        session, "GET", url, headers=hls_headers(referer, player_headers), timeout=timeout,
+        allow_redirects=False,
     ) as response:
         if response.status_code != 200:
             return ""

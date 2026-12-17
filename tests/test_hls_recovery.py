@@ -87,6 +87,40 @@ class HlsRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.calls[name], 4 if name == "9.ts" else 1)
         self.assert_complete()
 
+    async def test_plain_text_hls_keeps_player_headers_through_fragment_download(self):
+        self.item.update(
+            url="https://cdn.example/playlist.txt", height=720, referer="https://player.example/",
+            player_headers={"Origin": "https://player.example", "User-Agent": "Test player"},
+        )
+        packets = (b"\x47" + bytes(187)) * 8
+        files = {
+            "playlist.txt": b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720p/index.txt\n",
+            "720p/index.txt": b"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\nseg.png\n#EXT-X-ENDLIST\n",
+            "720p/seg.png": packets,
+        }
+        seen = set()
+
+        def serve(downloader, request):
+            downloader.params["fixup"] = "never"
+            path = request.url.removeprefix("https://cdn.example/")
+            seen.add(path)
+            # urlopen runs before yt-dlp merges the global and per-request headers.
+            headers = downloader.params["http_headers"].copy()
+            headers.update(request.headers)
+            self.assertEqual(headers.get("Referer"), "https://player.example/")
+            self.assertEqual(headers.get("Origin"), "https://player.example")
+            self.assertEqual(headers.get("User-Agent"), "Test player")
+            data = files[path]
+            return Response(BytesIO(data), request.url, {
+                "Content-Type": "image/png" if path.endswith(".png") else "text/plain",
+                "Content-Length": str(len(data)),
+            })
+
+        with patch.object(YoutubeDL, "urlopen", serve):
+            self.assertEqual(await self.download(), ("success", len(packets)))
+        self.assertEqual(seen, set(files))
+        self.assertEqual((self.folder / "movie.mp4").read_bytes(), packets)
+
     async def test_longer_outage_resumes_journal_with_fewer_connections(self):
         self.failures = 5
         self.assertEqual(await self.download(), ("success", 48 * 188))

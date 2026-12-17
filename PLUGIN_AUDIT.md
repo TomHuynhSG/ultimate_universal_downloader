@@ -1,6 +1,6 @@
 # Plugin compatibility checks
 
-Checked on 14 December 2026. The plugin manager loaded all 18 site extractors. The example template is excluded. Checks used public pages, reader metadata, playlist text, and HTTP response headers. They did not save media, run full downloads, or test every link, account type, or region.
+The 14 December 2026 check loaded all 18 site extractors, excluding the example template. It used public pages, reader metadata, playlist text, and HTTP response headers without saving media. The SexTB follow-up on 17 December included one full download. These checks cover a sample of links and may vary by account type or region.
 
 ## Updated extractors
 
@@ -25,7 +25,7 @@ Checked on 14 December 2026. The plugin manager loaded all 18 site extractors. T
 | NHentai | A gallery yielded 16 pages. Both ends returned JPEG headers. |
 | NovelCrow | A sample comic yielded 17 pages. Both ends returned WebP headers. |
 | Pornhub | All six supplied pages exposed working 720p MP4 headers and 720p HLS backup playlists. |
-| SexTB | The movie and player HTML both listed three public servers. The headless browser received HTTP 403, so live stream selection remains unverified. Use the visible Playwright window for the site's prompts. |
+| SexTB | On 17 December, all five supplied links across .net and .cc selected F4 at 720p in visible Chromium. One full download produced a 1280×720 MP4 with H.264 video and AAC audio. The video duration matched the 1,749-segment playlist. Some other mirrors returned standalone PNG images or HTTP 404 for media segments. |
 | SpankBang | Four supplied pages returned 720p MP4 headers and 720p playlists. Browser checks varied between requests. The first example required a browser check each time. |
 | WeebCentral | The series list contained 213 chapters. Sample chapters yielded 20 and 217 pages. Both ends of the 20-page chapter returned PNG headers. |
 | X/Twitter | A public video post returned MP4 headers through FxTwitter. An older test post returned 404 from FxTwitter and the VxTwitter fallback returned 403. |
