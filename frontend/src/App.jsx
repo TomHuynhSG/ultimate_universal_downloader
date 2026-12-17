@@ -112,14 +112,8 @@ const TaskCard = memo(function TaskCard({
   const singleVideo = singleMedia && Boolean(meta.video_mode)
   const unavailable = task.status === 'failed' && meta.phase === 'unavailable'
 
-  let borderColor = 'rgba(255,255,255,0.05)'
-  if (task.status === 'completed') borderColor = 'rgba(16,185,129,0.6)'
-  if (task.status === 'completed_with_errors') borderColor = 'rgba(234,179,8,0.7)'
-  if (task.status === 'extracting') borderColor = 'rgba(59,130,246,0.6)'
-  if (['error', 'failed'].includes(task.status)) borderColor = 'rgba(239,68,68,0.6)'
-
   return (
-    <article className="glass-panel" style={{ padding: '1.5rem', border: `3px solid ${borderColor}` }}>
+    <article className="glass-panel task-card" data-status={task.status}>
       <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
         {task.thumbnail && (
           <img
@@ -141,7 +135,7 @@ const TaskCard = memo(function TaskCard({
           </a>
 
           {task.status === 'extracting' && meta.total > 0 && (
-            <p style={{ color: '#60a5fa', marginTop: '8px', fontSize: '0.85rem' }}>
+            <p style={{ color: 'var(--task-accent)', marginTop: '8px', fontSize: '0.85rem' }}>
               Extracting gallery {meta.completed || 0} / {meta.total}
               {meta.errors ? ` • ${meta.errors} failed` : ''}
             </p>
@@ -151,7 +145,7 @@ const TaskCard = memo(function TaskCard({
             <p style={{ color: '#fca5a5', marginTop: '8px', fontSize: '0.85rem' }}>{meta.message}</p>
           ) : (
             <div style={{ height: '6px', marginTop: '12px', background: 'rgba(255,255,255,0.1)', borderRadius: '99px', overflow: 'hidden' }}>
-              <div style={{ width: `${task.progress}%`, height: '100%', background: 'var(--accent-primary)', transition: 'width .25s ease' }} />
+              <div style={{ width: `${task.progress}%`, height: '100%', background: 'var(--task-accent, var(--accent-primary))', transition: 'width .25s ease' }} />
             </div>
           )}
 
@@ -188,9 +182,13 @@ const TaskCard = memo(function TaskCard({
         </div>
 
         <aside style={{ flexShrink: 0, textAlign: 'right' }}>
-          {!unavailable && <strong>{task.progress}%</strong>}
-          <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-            {unavailable ? 'Source unavailable' : task.status}
+          {!unavailable && <strong className="with-status-dot">{task.progress}%</strong>}
+          <p>
+            <span className={unavailable ? 'task-status with-status-dot' : 'task-status'}>
+              {task.status === 'downloading' && <Download size={14} aria-hidden="true" />}
+              {task.status === 'extracting' && <Layers size={14} aria-hidden="true" />}
+              {unavailable ? 'Source unavailable' : task.status}
+            </span>
             {task.priority && <span style={{ color: '#f59e0b', marginLeft: '6px' }}><Zap size={12} /> priority</span>}
           </p>
           {totals.total > 0 && !singleVideo && <p><Image size={13} /> {totals.done} / {totals.total}</p>}

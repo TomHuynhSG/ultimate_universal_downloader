@@ -36,6 +36,43 @@ p svg { margin-right: 4px; vertical-align: -2px; }
 .task-search > svg { position: absolute; left: 13px; color: var(--text-muted); pointer-events: none; }
 .task-search .input-field { padding-left: 38px; }
 .task-search small { flex: 0 0 auto; color: var(--text-muted); }
+.task-card { padding: 1.5rem; border: 3px solid rgba(255, 255, 255, .05); }
+.task-card[data-status="completed"] { --status-dot: #34d399; border-color: rgba(16, 185, 129, .6); }
+.task-card[data-status="completed_with_errors"] { --status-dot: #facc15; border-color: rgba(234, 179, 8, .7); }
+.task-card:is([data-status="error"], [data-status="failed"]) { --status-dot: #f87171; border-color: rgba(239, 68, 68, .6); }
+.task-card[data-status="paused"] { --status-dot: #fb923c; }
+.task-card[data-status="downloading"] { --task-accent: #38bdf8; }
+.task-card[data-status="extracting"] { --task-accent: #a78bfa; }
+.task-card:is([data-status="downloading"], [data-status="extracting"]) {
+  --task-tint: color-mix(in srgb, var(--task-accent) 16%, transparent);
+  border-color: var(--task-accent);
+  background: linear-gradient(100deg, var(--task-tint), transparent 85%), var(--bg-panel);
+  box-shadow: inset 4px 0 var(--task-accent), 0 0 18px var(--task-tint);
+}
+.task-card aside strong { color: var(--task-accent, var(--text-main)); }
+.with-status-dot { display: inline-flex; align-items: center; gap: 7px; }
+.with-status-dot::before {
+  content: '';
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--status-dot, var(--task-accent, var(--text-muted)));
+}
+.task-card:is([data-status="downloading"], [data-status="extracting"]) .task-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 4px 0;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--task-tint);
+  color: color-mix(in srgb, var(--task-accent) 55%, white);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  font-size: .72rem;
+}
+.task-status svg { margin: 0; }
 .btn, .icon-button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid var(--border-light); color: white; background: rgba(255, 255, 255, .08); cursor: pointer; transition: background .15s ease, transform .15s ease; }
 .btn { padding: 9px 16px; border-radius: 8px; font-weight: 600; }
 .icon-button { padding: 6px; border-radius: 7px; }
