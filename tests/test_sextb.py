@@ -331,7 +331,67 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(button.click.await_count, 2)
         self.assertEqual(page.goto.await_count, 2)
 
-    async def test_empty_player_retries_primary_sources_once_in_fresh_context(self):
+    async def test_stuck_switch_reloads_and_selects_requested_source_directly(self):
+        plugin = SexTBExtractor("https://sextb.net/test")
+        page = MagicMock()
+        page.goto = AsyncMock()
+        page.query_selector = AsyncMock(return_value=None)
+        servers = MagicMock()
+        servers.first.wait_for = AsyncMock()
+        servers.count = AsyncMock(return_value=2)
+        sw, fl, active = MagicMock(), MagicMock(), MagicMock()
+        sw.first.count = AsyncMock(return_value=1)
+        fl.first.count = AsyncMock(return_value=1)
+        sw.first.get_attribute = AsyncMock(return_value="episode active")
+        fl.first.get_attribute = AsyncMock(return_value="episode")
+        fl.first.click = AsyncMock()
+        active.first.wait_for = AsyncMock(side_effect=[PlaywrightTimeout("still SW"), None])
+        page.locator.side_effect = {
+            ".e-servers .episode": servers,
+            '.e-servers .episode[data-id="1"]': sw,
+            '.e-servers .episode[data-id="2"]': fl,
+            '.e-servers .episode[data-id="2"].active': active,
+        }.__getitem__
+        item = {"url": "https://example.org/fl.m3u8", "height": 720}
+        attempts = []
+
+        async def candidates(*args):
+            attempts.append(page.goto.await_count)
+            if len(attempts) == 1:
+                raise TimeoutError()
+            yield item
+
+        with patch("plugins.sextb._movie_candidates", candidates):
+            result = await plugin._select_source(page, None, "test", {"1": "SW", "2": "FL"}, 30)
+        self.assertEqual(attempts, [1, 2])
+        self.assertEqual(result, [{**item, "source": "FL"}])
+        self.assertEqual(fl.first.click.await_count, 2)
+        self.assertEqual(active.first.wait_for.await_count, 2)
+        sw.first.get_attribute.assert_awaited_once()
+
+    async def test_failed_switch_reload_preserves_earlier_candidate(self):
+        plugin = SexTBExtractor("https://sextb.net/test")
+        page = MagicMock()
+        page.goto = AsyncMock(side_effect=[None, PlaywrightTimeout("reload timed out")])
+        page.is_closed.return_value = False
+        page.query_selector = AsyncMock(return_value=None)
+        page.locator.return_value.count = AsyncMock(return_value=2)
+        button = page.locator.return_value.first
+        button.wait_for = AsyncMock(side_effect=[None, PlaywrightTimeout("still SW")])
+        button.count = AsyncMock(return_value=1)
+        button.get_attribute = AsyncMock(side_effect=["episode active", "episode"])
+        button.click = AsyncMock()
+        item = {"url": "https://example.org/sw.m3u8", "height": 720}
+
+        async def candidates(*args):
+            yield item
+
+        with patch("plugins.sextb._movie_candidates", candidates):
+            result = await plugin._select_source(page, None, "test", {"1": "SW", "2": "FL"}, 30)
+        self.assertEqual(page.goto.await_count, 2)
+        self.assertEqual(result, [{**item, "source": "SW"}])
+
+    async def test_empty_player_retries_primary_sources_in_independent_contexts(self):
         plugin = SexTBExtractor("https://sextb.net/test")
         sources = {"1": "SW", "2": "FL", "3": "F4", "4": "DD"}
         with (
@@ -340,19 +400,26 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         ):
             browser = MagicMock()
             playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=browser)
-            pages = [MagicMock(), MagicMock()]
+            pages = [MagicMock() for _ in range(4)]
             for page in pages:
                 page.is_closed.return_value = False
                 page.close = AsyncMock()
             browser.new_page = AsyncMock(side_effect=pages)
             browser.close = AsyncMock()
-            select.side_effect = [_NoPlayableSource("empty", detail="timeout"), [{"source": "SW"}]]
+            item = {"source": "FL", "url": "https://example.org/fl.m3u8", "height": 720}
+            select.side_effect = [
+                _NoPlayableSource("empty", detail="timeout"),
+                _NoPlayableSource("SW failed"),
+                [item],
+                SourceUnavailable("F4 page unavailable", retryable=True),
+            ]
             result = await plugin._from_player(None, "test", sources, 30)
-        self.assertEqual(result, [{"source": "SW"}])
+        self.assertEqual(result, [item])
         self.assertEqual(select.await_args_list[0].args, (pages[0], None, "test", sources, 30))
-        self.assertEqual(select.await_args_list[1].args, (
-            pages[1], None, "test", {"1": "SW", "2": "FL", "3": "F4"}, 18
-        ))
+        for index, label in enumerate(("SW", "FL", "F4"), 1):
+            self.assertEqual(select.await_args_list[index].args, (
+                pages[index], None, "test", {str(index): label}, 18
+            ))
         for page in pages:
             page.close.assert_awaited_once()
         browser.close.assert_awaited_once()

@@ -27,6 +27,7 @@ SAMPLE_BYTES = 128 * 1024
 SAMPLE_SECONDS = 5
 COMPARABLE_RATE = 0.8
 PLAY_GRACE_SECONDS = 1.5
+SWITCH_TIMEOUT_MS = 5000
 SOURCE_ORDER = {"F4": 0, "SW": 1, "FL": 2, "ST": 3, "DD": 4}
 PRIMARY_SOURCES = {"SW", "FL", "F4"}
 MOVIE_HOSTS = ("sextb.net", "sextb.cc")
@@ -450,16 +451,28 @@ class SexTBExtractor(BaseExtractor):
                 try:
                     return await check_mirrors(sources, timeout)
                 except _NoPlayableSource as first:
-                    # Switching embeds can leave a player unresponsive. Give
-                    # the primary providers one fresh context.
-                    retry = {k: v for k, v in sources.items() if v.upper() in PRIMARY_SOURCES}
-                    if not retry:
+                    # Replaying the same sequence can strand every retry on
+                    # the same embed. Start each primary mirror independently.
+                    candidates = {}
+                    failures = []
+                    for episode, label in sources.items():
+                        if label.upper() not in PRIMARY_SOURCES:
+                            continue
+                        try:
+                            items = await check_mirrors({episode: label}, min(timeout, 18))
+                        except SourceUnavailable as exc:
+                            if not isinstance(exc, _NoPlayableSource) and not exc.retryable:
+                                raise
+                            failures.append(exc.detail or f"{label} {exc}")
+                            continue
+                        for item in items:
+                            candidates.setdefault(item["url"], item)
+                    if candidates:
+                        return list(candidates.values())
+                    if not failures:
                         raise
-                    try:
-                        return await check_mirrors(retry, min(timeout, 18))
-                    except SourceUnavailable as last:
-                        detail = f"{first.detail}. Fresh player: {last.detail or last}"
-                        raise SourceUnavailable(str(first), detail=detail) from last
+                    detail = f"{first.detail}. Fresh players: {', '.join(failures)}"
+                    raise SourceUnavailable(str(first), detail=detail) from first
             finally:
                 await browser.close()
 
@@ -481,14 +494,15 @@ class SexTBExtractor(BaseExtractor):
 
         page.on("response", observe)
 
-        async def load_player():
+        async def load_player(timeout_ms):
             playlists.clear()
-            response = await page.goto(
-                f"https://sextb.net/e/{slug}", wait_until="domcontentloaded", timeout=timeout * 1000
-            )
+            response = None
             try:
+                response = await page.goto(
+                    f"https://sextb.net/e/{slug}", wait_until="domcontentloaded", timeout=timeout_ms
+                )
                 await page.locator(".e-servers .episode").first.wait_for(
-                    state="attached", timeout=timeout * 1000
+                    state="attached", timeout=timeout_ms
                 )
             except PlaywrightError as exc:
                 status = f" (HTTP {response.status})" if response else ""
@@ -498,7 +512,21 @@ class SexTBExtractor(BaseExtractor):
                     f"SexTB public player unavailable{status}. Try again later.", retryable=True
                 ) from exc
 
-        await load_player()
+        async def activate(selector):
+            button = page.locator(selector).first
+            if "active" in (await button.get_attribute("class", timeout=SWITCH_TIMEOUT_MS) or "").split():
+                return None
+            previous = await _player_frame(page)
+            playlists.clear()
+            await button.click(timeout=SWITCH_TIMEOUT_MS)
+            # A click can complete while the previous server stays selected.
+            # SexTB marks the button active after installing the new embed.
+            await page.locator(f"{selector}.active").first.wait_for(
+                state="attached", timeout=SWITCH_TIMEOUT_MS
+            )
+            return previous if previous != page.main_frame else None
+
+        await load_player(timeout * 1000)
         failures = []
         candidates = []
         for index, (episode, label) in enumerate(sources.items()):
@@ -510,19 +538,19 @@ class SexTBExtractor(BaseExtractor):
                 budget = min(timeout, 12 if label.upper() in PRIMARY_SOURCES else 6)
             try:
                 if index and not await page.locator(".e-servers .episode").count():
-                    await load_player()
-                button = page.locator(f'.e-servers .episode[data-id="{episode}"]').first
-                if not await button.count():
+                    await load_player(timeout * 1000)
+                selector = f'.e-servers .episode[data-id="{episode}"]'
+                if not await page.locator(selector).first.count():
                     failures.append(f"{label} missing")
                     continue
                 async with asyncio.timeout(budget) as attempt:
-                    previous = None
-                    if "active" not in (await button.get_attribute("class") or "").split():
-                        previous = await _player_frame(page)
-                        if previous == page.main_frame:
-                            previous = None
-                        playlists.clear()
-                        await button.click()
+                    try:
+                        previous = await activate(selector)
+                    except PlaywrightTimeout:
+                        # Retry the requested mirror directly, without replaying
+                        # earlier switches or extending this mirror's deadline.
+                        await load_player(SWITCH_TIMEOUT_MS)
+                        previous = await activate(selector)
                     async for item in _movie_candidates(page, session, playlists, timeout, previous):
                         if best is None:
                             deadline = asyncio.get_running_loop().time() + PLAY_GRACE_SECONDS
@@ -536,7 +564,11 @@ class SexTBExtractor(BaseExtractor):
                     reason = "no verified resolution" if playlists else "no playlist or MP4"
                     failures.append(f"{label} {reason} after {budget}s")
             except PlaywrightTimeout:
-                failures.append(f"{label} source button unavailable")
+                failures.append(f"{label} source did not activate")
+            except SourceUnavailable as exc:
+                if not exc.retryable:
+                    raise
+                failures.append(f"{label} {exc}")
             except PlaywrightError as exc:
                 if page.is_closed():
                     raise SourceUnavailable("SexTB player was closed.") from exc
