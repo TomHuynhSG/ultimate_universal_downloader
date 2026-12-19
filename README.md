@@ -108,7 +108,7 @@ The main components are:
 
 The dashboard sends task IDs, update timestamps and the current priority ID to `POST /api/downloads/sync`. The response includes the ordered IDs of up to 250 tasks and full records for new or changed tasks. Returning to a visible window refreshes the list immediately. The original `GET /api/downloads` endpoint remains available for full listings.
 
-New cards appear immediately with a label from the URL. While a task waits, UUD looks up its title and cover in the background. Up to three lookups run at once, each with an eight-second timeout and a 512 KiB page limit. If the site requires a browser or lacks preview data, the card may keep its initial label until extraction. When a download slot opens, extraction starts immediately and supplies the final metadata.
+New cards appear immediately with a label from the URL. While a task waits, UUD looks up its title and cover in the background. Up to three lookups run at once, each with an eight-second timeout and a 512 KiB page limit (4 MiB for Hitomi gallery metadata, which lists every page). If the site requires a browser or lacks preview data, the card may keep its initial label until extraction. When a download slot opens, extraction starts immediately and supplies the final metadata.
 
 The thumbnail proxy caches up to 128 images or 64 MiB of image data, whichever limit it reaches first. It shares concurrent requests for the same URL and referer and allows up to six simultaneous thumbnail fetches, separate from media downloads.
 

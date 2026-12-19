@@ -21,6 +21,7 @@ from backend.plugins.preview import PREVIEW_BYTES, fetch_document, preview_field
 from plugins.allmanga import AllMangaExtractor
 from plugins.ehentai import EHentaiExtractor
 from plugins.eightmuses import EightMusesExtractor
+from plugins.hitomi import HitomiExtractor
 from plugins.nhentai import NHentaiExtractor
 from plugins.twitter import TwitterExtractor
 
@@ -212,11 +213,17 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
             session.return_value.__aenter__.return_value.stream = stream
             _, body = await fetch_document(url)
             self.assertEqual(len(body), PREVIEW_BYTES)
+            response.headers = {"content-type": "application/javascript; charset=UTF-8"}
+            with self.assertRaises(ValueError):
+                await fetch_document(url)
+            _, body = await fetch_document(url, limit=4, content_types=("application/javascript",))
+            self.assertEqual(body, b"aaaa")
+            calls.clear()
             response.status_code = 302
             response.headers = {"location": "http://localhost/private"}
             with self.assertRaises(ValueError):
                 await fetch_document(url)
-            self.assertEqual(calls, [url, url])
+            self.assertEqual(calls, [url])
 
     async def test_metadata_only_plugins(self):
         with patch("plugins.twitter.fetch_document", return_value=("", json.dumps({
@@ -233,6 +240,28 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
             result = await AllMangaExtractor("https://allmanga.to/manga/abc").preview()
             self.assertEqual(result, ("Series", "https://aln.youtube-anime.com/s.jpg"))
             self.assertNotIn("chapters", fetch.await_args.kwargs["payload"]["query"])
+
+    async def test_hitomi_reads_gallery_metadata_instead_of_page_html(self):
+        image_hash = "0" * 61 + "abc"
+        gallery = "var galleryinfo = " + json.dumps({
+            "title": "Book", "artists": [{"artist": "some one"}], "files": [{"hash": image_hash, "name": "1.jpg"}],
+        })
+        cover = f"https://tn.gold-usergeneratedcontent.net/webpbigtn/c/ab/{image_hash}.webp"
+        origin = HitomiExtractor.ASSET_ORIGIN
+        with patch("plugins.hitomi.fetch_document", return_value=("", gallery.encode())) as fetch:
+            for url in ("https://hitomi.la/manga/book-english-12.html", "https://hitomi.la/reader/12.html#1"):
+                self.assertEqual(await HitomiExtractor(url).preview(), ("Book by Some One (12)", cover))
+                self.assertEqual(fetch.await_args.args, (f"{origin}/galleries/12.js",))
+        collection = HitomiExtractor("https://hitomi.la/artist/some%20one-english.html")
+        with patch("plugins.hitomi.fetch_document", side_effect=[
+            ("", (12).to_bytes(4, "big")), ("", gallery.encode()),
+        ]) as fetch:
+            self.assertEqual(await collection.preview(), ("Some One", cover))
+            self.assertEqual([call.args[0] for call in fetch.await_args_list], [
+                f"{origin}/artist/some%20one-english.nozomi", f"{origin}/galleries/12.js",
+            ])
+        with patch("plugins.hitomi.fetch_document", side_effect=ValueError("Preview unavailable")):
+            self.assertEqual(await collection.preview(), ("Some One", None))
 
     async def test_gallery_metadata_does_not_fetch_pages(self):
         gallery = {"id": 1, "title": {"english": "Book"}, "thumbnail": {"path": "a.jpg"},

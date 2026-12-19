@@ -25,8 +25,13 @@ def preview_label(url):
     return f"{site} - {name}" if name else site
 
 
-async def fetch_document(url, *, payload=None, headers=None, cookies=None):
-    """Read only the beginning of a public page or a plugin metadata response."""
+async def fetch_document(
+    url, *, payload=None, headers=None, cookies=None, limit=PREVIEW_BYTES, content_types=(),
+):
+    """Read at most `limit` bytes of a public page or a plugin metadata response.
+
+    Plugins whose metadata is not HTML or JSON list the extra `content_types` they expect.
+    """
     async with AsyncSession(impersonate="chrome", timeout=PREVIEW_TIMEOUT) as session:
         for name, value in (cookies or {}).items():
             session.cookies.set(name, value, domain=urlsplit(url).hostname)
@@ -44,12 +49,14 @@ async def fetch_document(url, *, payload=None, headers=None, cookies=None):
                 if response.status_code != 200:
                     raise ValueError("Preview unavailable")
                 mime = response.headers.get("content-type", "").partition(";")[0].lower()
-                if mime and mime not in {"text/html", "application/xhtml+xml", "application/json"}:
+                if mime and mime not in {
+                    "text/html", "application/xhtml+xml", "application/json", *content_types,
+                }:
                     raise ValueError("Unexpected preview content type")
                 body = bytearray()
                 async for chunk in response.aiter_content():
-                    body.extend(chunk[:PREVIEW_BYTES - len(body)])
-                    if len(body) >= PREVIEW_BYTES:
+                    body.extend(chunk[:limit - len(body)])
+                    if len(body) >= limit:
                         break
                 return url, bytes(body)
     raise ValueError("Too many preview redirects")

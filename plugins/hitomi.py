@@ -11,6 +11,7 @@ from playwright.async_api import async_playwright
 from backend.core.config import get_settings
 from backend.core.paths import sanitize_component
 from backend.plugins.base import BaseExtractor
+from backend.plugins.preview import fetch_document
 from backend.plugins.utils import bounded_map
 
 
@@ -18,6 +19,8 @@ class HitomiExtractor(BaseExtractor):
     URLS = ["hitomi.la"]
     ASSET_ORIGIN = "https://ltn.gold-usergeneratedcontent.net"
     IMAGE_DOMAIN = "gold-usergeneratedcontent.net"
+    # A gallery lists every page in its metadata, so large ones exceed the usual limit.
+    PREVIEW_GALLERY_BYTES = 4 * 1024 * 1024
     _resolver = None
     _resolver_loaded_at = 0.0
     _resolver_lock = None
@@ -86,11 +89,10 @@ class HitomiExtractor(BaseExtractor):
                 await asyncio.sleep(0.5 * (2**attempt))
         raise last_error or RuntimeError(f"Failed to fetch {url}")
 
-    async def _fetch_gallery(self, session, gallery_id, resolver, foldered):
-        response = await self._get(
-            session, f"{self.ASSET_ORIGIN}/galleries/{gallery_id}.js"
-        )
-        match = re.search(r"var\s+galleryinfo\s*=\s*(\{.*\})\s*;?\s*$", response.text, re.S)
+    @staticmethod
+    def _parse_gallery(text, gallery_id):
+        """Return the gallery metadata and the title used for its card and folder."""
+        match = re.search(r"var\s+galleryinfo\s*=\s*(\{.*\})\s*;?\s*$", text, re.S)
         if not match:
             raise RuntimeError(f"Gallery {gallery_id} metadata was malformed")
         data = json.loads(match.group(1))
@@ -106,6 +108,50 @@ class HitomiExtractor(BaseExtractor):
             f"{raw_title}{artist_suffix} ({gallery_id})",
             fallback=f"Hitomi Gallery {gallery_id}",
         )
+        return data, gallery_title
+
+    async def _preview_gallery(self, gallery_id):
+        _, body = await fetch_document(
+            f"{self.ASSET_ORIGIN}/galleries/{gallery_id}.js",
+            limit=self.PREVIEW_GALLERY_BYTES,
+            content_types=("application/javascript", "text/javascript"),
+        )
+        data, title = self._parse_gallery(body.decode("utf-8", errors="replace"), gallery_id)
+        files = data.get("files") or [{}]
+        image_hash = files[0].get("hash") or ""
+        if not re.fullmatch(r"[0-9a-f]{64}", image_hash):
+            return title, None
+        # Covers use a fixed path, so the queue does not need the image resolver.
+        return title, (
+            f"https://tn.{self.IMAGE_DOMAIN}/webpbigtn/"
+            f"{image_hash[-1]}/{image_hash[-3:-1]}/{image_hash}.webp"
+        )
+
+    async def preview(self):
+        # Hitomi fills its pages with JavaScript, so their HTML has no title or cover.
+        if gallery_id := self._gallery_id(self.url):
+            return await self._preview_gallery(gallery_id)
+        path = urllib.parse.urlparse(self.url).path
+        if not path.endswith(".html"):
+            return None, None
+        title = self._collection_slug_title(self.url)
+        try:
+            # The index is a list of 4-byte gallery IDs; the first one supplies the cover.
+            _, body = await fetch_document(
+                f"{self.ASSET_ORIGIN}{path[:-5]}.nozomi",
+                limit=4,
+                content_types=("application/x-nozomi", "application/octet-stream"),
+            )
+            _, cover = await self._preview_gallery(struct.unpack(">I", body)[0])
+        except Exception:
+            cover = None
+        return title, cover
+
+    async def _fetch_gallery(self, session, gallery_id, resolver, foldered):
+        response = await self._get(
+            session, f"{self.ASSET_ORIGIN}/galleries/{gallery_id}.js"
+        )
+        data, gallery_title = self._parse_gallery(response.text, gallery_id)
 
         items = []
         for file_data in data.get("files", []):
