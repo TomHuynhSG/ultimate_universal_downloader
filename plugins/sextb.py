@@ -121,6 +121,7 @@ def _movie_name(soup, slug):
     description = name[code.end():] if code else name
     description = description.strip(" -")
     stem = f"{_cast_prefix(soup, identifier)}{identifier} {description}".strip()
+    stem = stem.replace("[LTX AI Uncensored]", "[LTX]")
     return identifier, sanitize_filename(f"{stem}.mp4", max_length=MAX_MOVIE_FILENAME_LENGTH)
 
 
