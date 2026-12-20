@@ -151,7 +151,7 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result[0]["filename"], "SNOS-234-RM [LTX] Movie.mp4")
 
     async def test_page_title_survives_player_lookup_and_filename_cleanup(self):
-        title = "ABC-123-RM [LTX AI Uncensored] [Reducing Mosaic] A Long Title"
+        title = "ABC-123-RM Decensored [LTX AI Uncensored] [Reducing Mosaic] A Long Title"
         html = PAGE + f'<meta property="og:title" content="{title}">'
         plugin = SexTBExtractor("https://sextb.cc/opaque123")
         session = AsyncMock()
@@ -206,9 +206,12 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(_movie_name(soup, "mide-083-rm")[1], "MIDE-083-RM [LTX] Movie.mp4")
 
     def test_filename_shortens_each_bracketed_ltx_label(self):
-        html = "<h1>JUR-040 Decensored [LTX AI Uncensored] Movie [LTX AI Uncensored]</h1>"
+        html = (
+            "<h1>JUR-040 Decensored [LTX AI Uncensored] Movie [LTX AI Uncensored] "
+            "Decensored [LTX AI Uncensored]</h1>"
+        )
         soup = BeautifulSoup(html, "html.parser")
-        self.assertEqual(_movie_name(soup, "3vxu4ycdq")[1], "JUR-040 Decensored [LTX] Movie [LTX].mp4")
+        self.assertEqual(_movie_name(soup, "3vxu4ycdq")[1], "JUR-040 [LTX] Movie [LTX] [LTX].mp4")
 
     def test_gvh_filename_preserves_ltx_and_description(self):
         description = "Sex Appeal PA Chairman And Evil Brat Student Council Eimi Fukada"
