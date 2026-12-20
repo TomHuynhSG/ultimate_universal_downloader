@@ -4,17 +4,22 @@ import shutil
 import subprocess
 import threading
 import time
+from io import BytesIO
 from pathlib import Path
 
 import yt_dlp
+from yt_dlp.downloader.fragment import FragmentFD
+from yt_dlp.downloader.hls import HlsFD
+from yt_dlp.networking import Response
 from yt_dlp.networking.exceptions import HTTPError
 
-from backend.core.streams import RETRYABLE_STATUSES, retry_delay
+from backend.core.streams import RETRYABLE_STATUSES, image_length, retry_delay
 
 
 HLS_RETRY_DELAYS = (0.25, 0.75, 1.5)
 HLS_RETRYABLE_STATUSES = RETRYABLE_STATUSES | {404}
 MAX_HLS_COOLDOWN = 30
+MAX_PLACEHOLDER_BYTES = 64 * 1024
 
 
 class HlsRequestError(RuntimeError):
@@ -28,6 +33,26 @@ class HlsRequestError(RuntimeError):
     @property
     def can_resume(self):
         return self.status in HLS_RETRYABLE_STATUSES and self.delay <= MAX_HLS_COOLDOWN
+
+
+class IncompleteHls(RuntimeError):
+    """The source serves a bare image where a video segment should be."""
+
+    def __init__(self):
+        super().__init__("HLS source is missing video segments")
+
+
+def _append_video(self, ctx, frag_content):
+    """Drop the image some mirrors put before each segment, which hides the video from FFmpeg."""
+    size = image_length(frag_content)
+    if size and size == len(frag_content):
+        raise IncompleteHls()
+    FragmentFD._append_fragment(self, ctx, frag_content[size:])
+
+
+# yt-dlp has no option for this. Unwrap complete fragments instead of responses,
+# so byte offsets still match the server when an interrupted one resumes.
+HlsFD._append_fragment = _append_video
 
 
 class _HlsRequests:
@@ -48,7 +73,8 @@ class _HlsRequests:
         if self.check_cancelled:
             self.check_cancelled()
         if self.failure:
-            raise HlsRequestError(*self.failure)
+            error, *args = self.failure
+            raise error(*args)
 
     def _wait_for_turn(self, deadline=None):
         # yt-dlp submits the entire playlist to its pool. While one worker
@@ -67,13 +93,31 @@ class _HlsRequests:
                 else:
                     self.condition.wait(0.1)
 
+    def _reject_placeholder(self, response):
+        """Stop every worker at the first bare image instead of fetching the whole film."""
+        size = response.headers.get("Content-Length") or ""
+        if (
+            response.status != 200
+            or not (response.headers.get("Content-Type") or "").lower().startswith("image/")
+            or not size.isdecimal() or int(size) > MAX_PLACEHOLDER_BYTES
+        ):
+            return response
+        body = response.read()
+        response.close()
+        if body and image_length(body) == len(body):
+            with self.condition:
+                self.failure = (IncompleteHls,)
+                self.condition.notify_all()
+            raise IncompleteHls()
+        return Response(BytesIO(body), response.url, response.headers, response.status)
+
     def __call__(self, request, *args, **kwargs):
         self._wait_for_turn()
         retries = 0
         try:
             while True:
                 try:
-                    return self.urlopen(request, *args, **kwargs)
+                    return self._reject_placeholder(self.urlopen(request, *args, **kwargs))
                 except HTTPError as exc:
                     status = exc.status
                     # Leave range negotiation (416) and redirects to yt-dlp.
@@ -89,7 +133,7 @@ class _HlsRequests:
                     self._check()
                     error = HlsRequestError(status, after)
                     if not error.can_resume or retries >= len(HLS_RETRY_DELAYS):
-                        self.failure = (status, after)
+                        self.failure = (HlsRequestError, status, after)
                         self.condition.notify_all()
                         raise error
                     if not retries:

@@ -16,15 +16,19 @@ from playwright.async_api import (
 
 from backend.core.config import get_settings
 from backend.core.paths import MAX_MOVIE_FILENAME_LENGTH, sanitize_component, sanitize_filename
-from backend.core.streams import open_stream
+from backend.core.streams import image_length, open_stream
 from backend.plugins.base import BaseExtractor, InvalidVideoURL, SourceUnavailable
 from backend.plugins.hls import hls_headers, playlist_variants, read_playlist as _playlist
 from backend.plugins.preview import page_preview, parse_page
+from backend.plugins.utils import bounded_map
 
 
 EPISODES = ".episode-list .episode[data-id], .e-servers .episode[data-id]"
 SAMPLE_BYTES = 128 * 1024
 SAMPLE_SECONDS = 5
+SPOT_CHECKS = 16
+SPOT_CHECK_BYTES = 4 * 1024
+SPOT_CHECK_SECONDS = 10
 COMPARABLE_RATE = 0.8
 PLAY_GRACE_SECONDS = 1.5
 SWITCH_TIMEOUT_MS = 5000
@@ -38,6 +42,10 @@ EDITION_LABELS = re.compile(
 
 class _NoPlayableSource(SourceUnavailable):
     """The player loaded, but none of the listed mirrors returned a stream."""
+
+
+class _PlayerRefused(SourceUnavailable):
+    """The player loaded, but declined to run in an automated browser."""
 
 
 class _InvalidSegment(Exception):
@@ -168,9 +176,7 @@ def _playlist_variant(text):
     return max(variants, key=lambda pair: _quality_key(pair[0]), default=(None, None))
 
 
-async def _sample_urls(session, item, timeout):
-    if item.get("type") != "hls":
-        return [item["url"]]
+async def _segments(session, item, timeout):
     variant = item.get("_variant_url")
     if not variant or not await _public_media(variant):
         return []
@@ -179,11 +185,18 @@ async def _sample_urls(session, item, timeout):
     )
     if not playlist.startswith("#EXTM3U"):
         return []
+    return [
+        urljoin(variant, line) for line in map(str.strip, playlist.splitlines())
+        if line and not line.startswith("#")
+    ]
+
+
+async def _sample_urls(session, item, timeout):
+    if item.get("type") != "hls":
+        return [item["url"]]
+    segments = await _segments(session, item, timeout)
     # The opening segment can be cached and much faster than the rest.
-    segments = [line for line in map(str.strip, playlist.splitlines()) if line and not line.startswith("#")]
-    if not segments:
-        return []
-    return list(dict.fromkeys(urljoin(variant, line) for line in (segments[0], segments[len(segments) // 2])))
+    return list(dict.fromkeys((segments[0], segments[len(segments) // 2]))) if segments else []
 
 
 def _media_prefix(sample):
@@ -197,6 +210,52 @@ def _media_prefix(sample):
     )
 
 
+async def _read_prefix(session, url, item, timeout, limit):
+    """Read up to limit bytes of a media file, or None if the server sends something else."""
+    headers = hls_headers(item["referer"], item.get("player_headers"))
+    headers["Range"] = f"bytes=0-{limit - 1}"
+    async with open_stream(
+        session, "GET", url, headers=headers, timeout=timeout, allow_redirects=False
+    ) as response:
+        content_type = response.headers.get("content-type", "").lower()
+        if response.status_code not in (200, 206) or content_type.startswith(
+            ("text/html", "application/json")
+        ):
+            return None
+        sample = bytearray()
+        async for chunk in response.aiter_content():
+            sample.extend(chunk[:limit - len(sample)])
+            if len(sample) == limit:
+                break
+    return sample
+
+
+async def _has_gaps(session, item, timeout):
+    """Spot-check the whole film for segments that are only an image.
+
+    A mirror can lose half of its segments this way while its playlist, its
+    opening and most individual samples still look valid.
+    """
+    async def is_gap(url):
+        if not await _public_media(url):
+            return False
+        sample = await _read_prefix(session, url, item, timeout, SPOT_CHECK_BYTES)
+        # A full prefix may just be a larger image in front of the video.
+        return bool(sample) and len(sample) < SPOT_CHECK_BYTES and image_length(sample) == len(sample)
+
+    try:
+        async with asyncio.timeout(min(timeout, SPOT_CHECK_SECONDS)):
+            segments = await _segments(session, item, timeout)
+            step = max(1, len(segments) / SPOT_CHECKS)
+            picks = [segments[int(n * step)] for n in range(min(SPOT_CHECKS, len(segments)))]
+            results = await bounded_map(picks, is_gap, limit=4, return_exceptions=True)
+    except Exception:
+        # A slow or failed check says nothing about the content. The download
+        # itself still stops at the first missing segment.
+        return False
+    return any(result is True for result in results)
+
+
 async def _sample_rate(session, item, timeout):
     """Time bounded media prefixes in memory under one transfer deadline."""
     received = 0
@@ -204,38 +263,26 @@ async def _sample_rate(session, item, timeout):
     try:
         async with asyncio.timeout(min(timeout, SAMPLE_SECONDS)):
             urls = await _sample_urls(session, item, timeout)
-        headers = hls_headers(item["referer"], item.get("player_headers"))
-        headers["Range"] = f"bytes=0-{SAMPLE_BYTES - 1}"
         started = loop.time()
         async with asyncio.timeout(min(timeout, SAMPLE_SECONDS)):
             for url in urls:
                 if not await _public_media(url):
                     return None
-                async with open_stream(
-                    session, "GET", url, headers=headers, timeout=timeout, allow_redirects=False
-                ) as response:
-                    content_type = response.headers.get("content-type", "").lower()
-                    if response.status_code not in (200, 206) or content_type.startswith(
-                        ("text/html", "application/json")
-                    ):
-                        return None
-                    sample = bytearray()
-                    async for chunk in response.aiter_content():
-                        sample.extend(chunk[:SAMPLE_BYTES - len(sample)])
-                        if len(sample) == SAMPLE_BYTES:
-                            break
-                    # F4 labels MPEG-TS as image/png. Some other mirrors
-                    # prepend a PNG to the packets or send just that PNG.
-                    if sample.startswith(b"\x89PNG\r\n\x1a\n"):
-                        end = sample.find(b"IEND\xae\x42\x60\x82")
-                        if end < 0 or not _media_prefix(sample[end + 8:]):
-                            raise _InvalidSegment
-                        item["fallback_only"] = True
-                    elif not _media_prefix(sample):
-                        # An opaque or encrypted segment can still work in
-                        # yt-dlp, but its byte count cannot verify the mirror.
-                        return None
-                    received += len(sample)
+                sample = await _read_prefix(session, url, item, timeout, SAMPLE_BYTES)
+                if sample is None:
+                    return None
+                # F4 labels MPEG-TS as image/png. Some other mirrors prepend
+                # a PNG or WebP to the packets or send just that image.
+                wrapper = image_length(sample)
+                if wrapper:
+                    if not _media_prefix(sample[wrapper:]):
+                        raise _InvalidSegment
+                    item["fallback_only"] = True
+                elif not _media_prefix(sample):
+                    # An opaque or encrypted segment can still work in
+                    # yt-dlp, but its byte count cannot verify the mirror.
+                    return None
+                received += len(sample)
     except _InvalidSegment:
         raise
     except Exception:
@@ -360,6 +407,10 @@ async def _movie_candidates(page, session, playlists, timeout, previous=None):
                         if item:
                             yield item
 
+                # F4 shows this notice instead of a video. Waiting won't help.
+                if await frame.get_by_text("Developer tools are not allowed").count():
+                    raise _PlayerRefused("does not allow automated browsers", retryable=True)
+
                 # Some players preload their playlist while a play control is
                 # covered. Never discard those responses on an optional click.
                 if loop.time() >= play_after[frame]:
@@ -382,6 +433,11 @@ class SexTBExtractor(BaseExtractor):
     URLS = list(MOVIE_HOSTS)
     flat_directory = True
     retry_metadata = True
+
+    def __init__(self, url, progress_callback=None):
+        super().__init__(url, progress_callback)
+        # Mirrors that answered but cannot supply this movie, by episode ID.
+        self.unusable = {}
 
     def needs_title_refresh(self, title):
         return bool(re.fullmatch(r"SexTB - [\w-]+", title or ""))
@@ -458,7 +514,7 @@ class SexTBExtractor(BaseExtractor):
                     candidates = {}
                     failures = []
                     for episode, label in sources.items():
-                        if label.upper() not in PRIMARY_SOURCES:
+                        if label.upper() not in PRIMARY_SOURCES or episode in self.unusable:
                             continue
                         try:
                             items = await check_mirrors({episode: label}, min(timeout, 18))
@@ -471,10 +527,14 @@ class SexTBExtractor(BaseExtractor):
                             candidates.setdefault(item["url"], item)
                     if candidates:
                         return list(candidates.values())
-                    if not failures:
+                    if not failures and not self.unusable:
                         raise
-                    detail = f"{first.detail}. Fresh players: {', '.join(failures)}"
-                    raise SourceUnavailable(str(first), detail=detail) from first
+                    message, detail = str(first), first.detail
+                    if self.unusable:
+                        message = f"No complete SexTB video available: {', '.join(self.unusable.values())}."
+                    if failures:
+                        detail = f"{detail}. Fresh players: {', '.join(failures)}"
+                    raise SourceUnavailable(message, detail=detail) from first
             finally:
                 await browser.close()
 
@@ -567,6 +627,9 @@ class SexTBExtractor(BaseExtractor):
                     failures.append(f"{label} {reason} after {budget}s")
             except PlaywrightTimeout:
                 failures.append(f"{label} source did not activate")
+            except _PlayerRefused as exc:
+                self.unusable[episode] = f"{label} {exc}"
+                failures.append(self.unusable[episode])
             except SourceUnavailable as exc:
                 if not exc.retryable:
                     raise
@@ -580,6 +643,12 @@ class SexTBExtractor(BaseExtractor):
                 if page.is_closed():
                     raise SourceUnavailable("SexTB player was closed.") from exc
                 failures.append(f"{label} {type(exc).__name__}")
+            # Reject a damaged mirror here, before it shortens the time given
+            # to the remaining ones or prevents the fresh player attempts.
+            if best and await _has_gaps(session, best, timeout):
+                self.unusable[episode] = f"{label} is missing parts of the video"
+                failures.append(self.unusable[episode])
+                best = None
             if best and not any(c["url"] == best["url"] for c in candidates):
                 candidates.append({**best, "source": label})
         if candidates:

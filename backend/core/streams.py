@@ -28,6 +28,17 @@ async def validate_public_url(url):
     return parsed.geturl()
 
 
+def image_length(data):
+    """Return how much of data is a leading PNG or WebP image, or 0 for anything else."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        end = data.find(b"IEND\xae\x42\x60\x82")
+        return end + 8 if end >= 0 else len(data)
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        size = int.from_bytes(data[4:8], "little")
+        return min(8 + size + size % 2, len(data))
+    return 0
+
+
 def retry_delay(headers, default):
     value = headers.get("retry-after", "").strip()
     try:

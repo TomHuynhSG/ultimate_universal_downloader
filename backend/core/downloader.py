@@ -24,7 +24,7 @@ from backend.core import ranges
 from backend.core.checkpoint import VideoCheckpoint
 from backend.core.config import get_settings
 from backend.core.limits import ResizableLimiter
-from backend.core.media import HlsRequestError, MediaProcessor
+from backend.core.media import HlsRequestError, IncompleteHls, MediaProcessor
 from backend.core.paths import (
     MAX_FILENAME_LENGTH,
     MAX_MOVIE_FILENAME_LENGTH,
@@ -2144,7 +2144,7 @@ class DownloadManager:
                 if self.is_task_cancelled(task_id) or self.is_chapter_cancelled(task_id, folder_name):
                     await discard_partial()
                     return "cancelled", 0
-                if isinstance(exc, HlsRequestError):
+                if isinstance(exc, (HlsRequestError, IncompleteHls)):
                     logger.log(f"WARN: {exc}. Stopping this source.")
                     return "failed", 0
                 if is_hls and has_backup:

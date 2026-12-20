@@ -9,7 +9,11 @@ from unittest.mock import MagicMock, Mock, patch
 from backend.core.downloader import DownloadManager, MirrorWatch, SlowMirror
 from backend.core.limits import ResizableLimiter
 from backend.plugins.base import SourceUnavailable
-from plugins.sextb import SAMPLE_BYTES, _rank_sources, _sample_rate
+from plugins.sextb import SAMPLE_BYTES, SPOT_CHECKS, _has_gaps, _rank_sources, _sample_rate
+
+
+WEBP = b"RIFF" + (64).to_bytes(4, "little") + b"WEBPVP8X" + bytes(56)
+PACKETS = (b"\x47" + bytes(187)) * 8
 
 
 class SourceRankingTests(unittest.IsolatedAsyncioTestCase):
@@ -82,6 +86,63 @@ class SourceRankingTests(unittest.IsolatedAsyncioTestCase):
             if url.endswith(".png"):
                 expected["Range"] = f"bytes=0-{SAMPLE_BYTES - 1}"
             self.assertEqual(headers, expected)
+
+    async def test_webp_wrapped_segments_are_sampled_and_bare_ones_rejected(self):
+        item = {
+            "source": "SW", "type": "hls", "height": 720, "referer": "https://player.example/",
+            "_variant_url": "https://cdn.example/index.txt",
+        }
+        for body, accepted in ((WEBP + PACKETS, True), (WEBP, False)):
+            @asynccontextmanager
+            async def stream(method, url, **kwargs):
+                async def chunks():
+                    yield body
+                yield SimpleNamespace(status_code=200, headers={"content-type": "image/webp"}, aiter_content=chunks)
+
+            with (
+                self.subTest(accepted=accepted),
+                patch("plugins.sextb._public_media", return_value=True),
+                patch("plugins.sextb._playlist", return_value="#EXTM3U\nfirst.webp\nmiddle.webp"),
+            ):
+                if accepted:
+                    ranked, = await _rank_sources(SimpleNamespace(stream=stream), [dict(item)], 5)
+                    self.assertGreater(ranked["sample_bps"], 0)
+                else:
+                    with self.assertRaises(SourceUnavailable):
+                        await _rank_sources(SimpleNamespace(stream=stream), [dict(item)], 5)
+
+    async def test_spot_check_finds_gaps_missed_by_the_opening_and_middle_samples(self):
+        item = {"type": "hls", "referer": "https://player.example/", "_variant_url": "https://cdn.example/index.txt"}
+        names = [f"{n}.png" for n in range(900)]
+        requests = []
+        gaps = set()
+        status = 206
+
+        @asynccontextmanager
+        async def stream(method, url, **kwargs):
+            name = url.rsplit("/", 1)[-1]
+            requests.append(name)
+
+            async def chunks():
+                yield WEBP if name in gaps else WEBP + PACKETS * 4
+            yield SimpleNamespace(status_code=status, headers={"content-type": "image/png"}, aiter_content=chunks)
+
+        session = SimpleNamespace(stream=stream)
+        with (
+            patch("plugins.sextb._public_media", return_value=True),
+            patch("plugins.sextb._playlist", return_value="#EXTM3U\n" + "\n".join(names)),
+        ):
+            self.assertFalse(await _has_gaps(session, item, 5))
+            self.assertEqual(len(set(requests)), SPOT_CHECKS)
+            self.assertGreater(max(int(name.split(".")[0]) for name in requests), 800)
+            # Both segments used for the speed sample are intact.
+            gaps.update(name for n, name in enumerate(names) if n not in (0, 450) and n % 9 < 5)
+            self.assertIsNotNone(await _sample_rate(session, dict(item), 5))
+            self.assertTrue(await _has_gaps(session, item, 5))
+            # An HTTP failure is not evidence that the video is missing.
+            status = 503
+            self.assertFalse(await _has_gaps(session, item, 5))
+        self.assertFalse(await _has_gaps(None, {"url": "https://example.org/movie.mp4"}, 5))
 
     async def test_hls_sample_resolves_relative_segment_and_stops_if_range_ignored(self):
         item = {

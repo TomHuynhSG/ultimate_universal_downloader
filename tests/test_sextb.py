@@ -16,6 +16,7 @@ from backend.plugins.manager import PluginManager
 from plugins.sextb import (
     SexTBExtractor,
     _NoPlayableSource,
+    _PlayerRefused,
     _movie_candidates,
     _movie_name,
     _movie_slug,
@@ -447,12 +448,72 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(select.await_count, 2)
         self.assertFalse(error.exception.retryable)
 
+    async def test_refused_and_damaged_mirrors_are_reported_without_fresh_attempts(self):
+        plugin = SexTBExtractor("https://sextb.net/test")
+        visited = []
+        plugin.progress_callback = lambda info: visited.append(info["source"])
+        page = MagicMock()
+        page.goto = AsyncMock()
+        page.close = AsyncMock()
+        page.is_closed.return_value = False
+        page.locator.return_value.count = AsyncMock(return_value=3)
+        button = page.locator.return_value.first
+        button.wait_for = AsyncMock()
+        button.count = AsyncMock(return_value=1)
+        button.get_attribute = AsyncMock(return_value="episode active")
+        playable = False
+
+        async def candidates(*args):
+            if visited[-1] == "F4":
+                raise _PlayerRefused("does not allow automated browsers", retryable=True)
+            if visited[-1] == "SW" or playable:
+                yield {"url": f"https://example.org/{visited[-1]}.m3u8", "type": "hls", "height": 720}
+            else:
+                raise TimeoutError()
+
+        async def has_gaps(session, item, timeout):
+            return "SW" in item["url"]
+
+        with (
+            patch("plugins.sextb.async_playwright") as playwright,
+            patch("plugins.sextb._movie_candidates", candidates),
+            patch("plugins.sextb._has_gaps", has_gaps),
+        ):
+            browser = MagicMock()
+            playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=browser)
+            browser.new_page = AsyncMock(return_value=page)
+            browser.close = AsyncMock()
+            sources = {"1": "F4", "2": "SW", "3": "FL"}
+            with self.assertRaises(SourceUnavailable) as error:
+                await plugin._from_player(None, "test", sources, 30)
+            self.assertEqual(visited, ["F4", "SW", "FL", "FL"])
+            self.assertIn("F4 does not allow automated browsers", str(error.exception))
+            self.assertIn("SW is missing parts of the video", str(error.exception))
+            # The damaged 720p copy must not cut FL's time short.
+            self.assertIn("FL no playlist or MP4 after 30s", error.exception.detail)
+            self.assertFalse(error.exception.retryable)
+
+            playable = True
+            result = await plugin._from_player(None, "test", sources, 30)
+        self.assertEqual([item["source"] for item in result], ["FL"])
+
+    async def test_player_that_rejects_automation_stops_waiting(self):
+        frame = MagicMock()
+        frame.is_detached.return_value = False
+        frame.url = "https://example.org/embed"
+        frame.locator.return_value.evaluate_all = AsyncMock(return_value=[])
+        frame.get_by_text.return_value.count = AsyncMock(return_value=1)
+        with patch("plugins.sextb._player_frame", return_value=frame):
+            with self.assertRaises(_PlayerRefused):
+                await asyncio.wait_for(anext(_movie_candidates(MagicMock(), None, [], 10)), timeout=2)
+
     async def test_playlist_arriving_during_covered_play_click_is_used(self):
         old_frame = MagicMock()
         frame = MagicMock()
         frame.is_detached.return_value = False
         frame.url = "https://example.org/embed"
         frame.locator.return_value.evaluate_all = AsyncMock(return_value=[])
+        frame.get_by_text.return_value.count = AsyncMock(return_value=0)
         play = frame.locator.return_value.first
         play.is_visible = AsyncMock(return_value=True)
         master = "https://example.org/master.m3u8"

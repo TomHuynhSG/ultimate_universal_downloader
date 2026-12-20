@@ -16,6 +16,10 @@ from backend.core.downloader import DownloadManager
 from backend.core.limits import ResizableLimiter
 
 
+PNG = b"\x89PNG\r\n\x1a\n" + bytes(54) + b"IEND\xae\x42\x60\x82"
+WEBP = b"RIFF" + (64).to_bytes(4, "little") + b"WEBPVP8X" + bytes(56)
+
+
 class HlsRecoveryTests(unittest.IsolatedAsyncioTestCase):
     """Exercise yt-dlp's actual fragment pool, ordered writer and resume journal offline."""
 
@@ -40,6 +44,7 @@ class HlsRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.failures = 3
         self.status = 404
         self.error_headers = {}
+        self.content_type = "video/mp2t"
         self.item = {"url": "https://example.org/movie.m3u8", "type": "hls", "filename": "movie.mp4"}
         self.missing = threading.Event()
         self.enterContext(patch("backend.core.media.HLS_RETRY_DELAYS", (0.02, 0.02, 0.02)))
@@ -61,7 +66,7 @@ class HlsRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 body = b"B" * len(body)
             return Response(BytesIO(body), request.url, {
                 "Content-Length": str(len(body)),
-                "Content-Type": "video/mp2t" if name in self.segments else "application/vnd.apple.mpegurl",
+                "Content-Type": self.content_type if name in self.segments else "application/vnd.apple.mpegurl",
             })
 
         self.enterContext(patch.object(YoutubeDL, "urlopen", serve))
@@ -168,6 +173,44 @@ class HlsRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.download(), ("success", len(packets)))
         self.assertEqual(seen, set(files))
         self.assertEqual((self.folder / "movie.mp4").read_bytes(), packets)
+
+    async def test_image_wrappers_are_removed_from_the_assembled_video(self):
+        self.failures = 0
+        video = b"".join(self.segments.values())
+        images = (PNG, WEBP)
+        self.segments = {
+            name: images[n % 2] + body for n, (name, body) in enumerate(self.segments.items())
+        }
+        for self.content_type in ("image/png", "video/mp2t"):
+            with self.subTest(content_type=self.content_type):
+                self.assertEqual(await self.download(), ("success", len(video)))
+                self.assertEqual((self.folder / "movie.mp4").read_bytes(), video)
+                (self.folder / "movie.mp4").unlink()
+
+    async def test_bare_image_segment_stops_source_and_never_publishes(self):
+        self.failures = 0
+        for image, self.content_type in ((PNG, "image/png"), (WEBP, "image/webp"), (PNG, "video/mp2t")):
+            with self.subTest(content_type=self.content_type):
+                self.calls.clear()
+                self.logger.reset_mock()
+                self.segments["9.ts"] = image
+                self.assertEqual(await self.download(), ("failed", 0))
+                self.assertEqual(self.calls["9.ts"], 1)
+                self.assertIn("missing video segments", str(self.logger.log.call_args_list))
+                self.assertNotIn("SUCCESS", str(self.logger.log.call_args_list))
+                self.assertEqual(list(self.folder.iterdir()), [])
+
+    async def test_bare_image_segment_switches_to_backup(self):
+        self.failures = 0
+        self.content_type = "image/png"
+        self.segments["9.ts"] = PNG
+        # The backup serves the same names with its own bytes.
+        size = sum(map(len, self.segments.values()))
+        self.item.update(source="first", height=None, alternatives=[{
+            "url": "https://example.org/backup/index.m3u8", "type": "hls", "source": "backup", "height": None,
+        }])
+        self.assertEqual(await self.download(), ("success", size))
+        self.assertEqual((self.folder / "movie.mp4").read_bytes(), b"B" * size)
 
     async def test_longer_outage_resumes_journal_with_fewer_connections(self):
         self.failures = 5
