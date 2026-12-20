@@ -35,6 +35,11 @@ SWITCH_TIMEOUT_MS = 5000
 SOURCE_ORDER = {"F4": 0, "SW": 1, "FL": 2, "ST": 3, "DD": 4}
 PRIMARY_SOURCES = {"SW", "FL", "F4"}
 MOVIE_HOSTS = ("sextb.net", "sextb.cc")
+# F4 times console.table to detect open developer tools. The call is also slow
+# under Playwright with no tools open, so skip it, and only on F4's own pages.
+F4_CONSOLE_FIX = r"""
+if (/(^|\.)f4[a-z]+\.[a-z]+$/.test(location.hostname)) console.table = () => {};
+"""
 EDITION_LABELS = re.compile(
     r"\[\s*(?:Reducing\s+Mosaic|English\s+Subtitle|Uncensored\s+L\*\*ked)\s*\]", re.I
 )
@@ -501,6 +506,7 @@ class SexTBExtractor(BaseExtractor):
                     page = await browser.new_page(accept_downloads=False)
                     page.on("popup", lambda popup: popup.close())
                     try:
+                        await page.add_init_script(F4_CONSOLE_FIX)
                         return await self._select_source(page, session, slug, mirrors, budget)
                     finally:
                         if not page.is_closed():

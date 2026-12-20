@@ -14,6 +14,7 @@ from backend.core.media import MediaProcessor
 from backend.plugins.base import SourceUnavailable
 from backend.plugins.manager import PluginManager
 from plugins.sextb import (
+    F4_CONSOLE_FIX,
     SexTBExtractor,
     _NoPlayableSource,
     _PlayerRefused,
@@ -412,6 +413,7 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
             pages = [MagicMock() for _ in range(4)]
             for page in pages:
                 page.is_closed.return_value = False
+                page.add_init_script = AsyncMock()
                 page.close = AsyncMock()
             browser.new_page = AsyncMock(side_effect=pages)
             browser.close = AsyncMock()
@@ -430,6 +432,7 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
                 pages[index], None, "test", {str(index): label}, 18
             ))
         for page in pages:
+            page.add_init_script.assert_awaited_once_with(F4_CONSOLE_FIX)
             page.close.assert_awaited_once()
         browser.close.assert_awaited_once()
 
@@ -441,7 +444,7 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         ):
             browser = MagicMock()
             playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=browser)
-            browser.new_page = AsyncMock(return_value=MagicMock())
+            browser.new_page = AsyncMock(return_value=MagicMock(add_init_script=AsyncMock()))
             browser.close = AsyncMock()
             with self.assertRaises(SourceUnavailable) as error:
                 await plugin._from_player(None, "test", {"1": "SW"}, 30)
@@ -454,6 +457,7 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
         plugin.progress_callback = lambda info: visited.append(info["source"])
         page = MagicMock()
         page.goto = AsyncMock()
+        page.add_init_script = AsyncMock()
         page.close = AsyncMock()
         page.is_closed.return_value = False
         page.locator.return_value.count = AsyncMock(return_value=3)
