@@ -32,6 +32,7 @@ SPOT_CHECK_SECONDS = 10
 COMPARABLE_RATE = 0.8
 PLAY_GRACE_SECONDS = 1.5
 SWITCH_TIMEOUT_MS = 5000
+VERIFY_SECONDS = 90
 SOURCE_ORDER = {"F4": 0, "SW": 1, "FL": 2, "ST": 3, "DD": 4}
 PRIMARY_SOURCES = {"SW", "FL", "F4"}
 MOVIE_HOSTS = ("sextb.net", "sextb.cc")
@@ -43,10 +44,16 @@ if (/(^|\.)f4[a-z]+\.[a-z]+$/.test(location.hostname)) console.table = () => {};
 EDITION_LABELS = re.compile(
     r"\[\s*(?:Reducing\s+Mosaic|English\s+Subtitle|Uncensored\s+L\*\*ked)\s*\]", re.I
 )
+# Cookie from a browser check the user completed. Never written to disk.
+_clearance = []
 
 
 class _NoPlayableSource(SourceUnavailable):
     """The player loaded, but none of the listed mirrors returned a stream."""
+
+
+class _NeedsVerification(SourceUnavailable):
+    """Cloudflare wants a person to confirm the browser before showing the player."""
 
 
 class _PlayerRefused(SourceUnavailable):
@@ -507,6 +514,8 @@ class SexTBExtractor(BaseExtractor):
                     page.on("popup", lambda popup: popup.close())
                     try:
                         await page.add_init_script(F4_CONSOLE_FIX)
+                        if _clearance:
+                            await page.context.add_cookies(_clearance)
                         return await self._select_source(page, session, slug, mirrors, budget)
                     finally:
                         if not page.is_closed():
@@ -525,6 +534,8 @@ class SexTBExtractor(BaseExtractor):
                         try:
                             items = await check_mirrors({episode: label}, min(timeout, 18))
                         except SourceUnavailable as exc:
+                            if isinstance(exc, _NeedsVerification) and candidates:
+                                break
                             if not isinstance(exc, _NoPlayableSource) and not exc.retryable:
                                 raise
                             failures.append(exc.detail or f"{label} {exc}")
@@ -561,14 +572,45 @@ class SexTBExtractor(BaseExtractor):
                 playlists.append((response.frame, response.url, response.request))
 
         page.on("response", observe)
+        failures = []
+        candidates = []
 
-        async def load_player(timeout_ms):
+        async def wait_for_person(attempt):
+            """Leave Cloudflare's check to the user, outside the mirror's own deadline."""
+            if candidates:
+                raise _NeedsVerification("SexTB asked for a browser check.")
+            loop = asyncio.get_running_loop()
+            remaining = attempt.when() - loop.time() if attempt else 0
+            if attempt:
+                attempt.reschedule(None)
+            await page.bring_to_front()
+            try:
+                await page.locator(".e-servers .episode").first.wait_for(
+                    state="attached", timeout=VERIFY_SECONDS * 1000
+                )
+            except PlaywrightTimeout as exc:
+                raise _NeedsVerification(
+                    "SexTB asked for a browser check that was not completed. Retry, then tick "
+                    "\"Verify you are human\" in the browser window."
+                ) from exc
+            # Later attempts and movies use new contexts. Keep only this
+            # cookie, in memory, so the user is not asked again for each one.
+            _clearance[:] = [
+                cookie for cookie in await page.context.cookies("https://sextb.net")
+                if cookie["name"] == "cf_clearance"
+            ]
+            if attempt:
+                attempt.reschedule(loop.time() + remaining)
+
+        async def load_player(timeout_ms, attempt=None):
             playlists.clear()
             response = None
             try:
                 response = await page.goto(
                     f"https://sextb.net/e/{slug}", wait_until="domcontentloaded", timeout=timeout_ms
                 )
+                if response and response.headers.get("cf-mitigated") == "challenge":
+                    await wait_for_person(attempt)
                 await page.locator(".e-servers .episode").first.wait_for(
                     state="attached", timeout=timeout_ms
                 )
@@ -595,8 +637,6 @@ class SexTBExtractor(BaseExtractor):
             return previous if previous != page.main_frame else None
 
         await load_player(timeout * 1000)
-        failures = []
-        candidates = []
         for index, (episode, label) in enumerate(sources.items()):
             await self.report_progress(completed=index, total=len(sources), source=label)
             best = None
@@ -617,7 +657,7 @@ class SexTBExtractor(BaseExtractor):
                     except PlaywrightTimeout:
                         # Retry the requested mirror directly, without replaying
                         # earlier switches or extending this mirror's deadline.
-                        await load_player(SWITCH_TIMEOUT_MS)
+                        await load_player(SWITCH_TIMEOUT_MS, attempt)
                         previous = await activate(selector)
                     async for item in _movie_candidates(page, session, playlists, timeout, previous):
                         if best is None:
@@ -636,6 +676,11 @@ class SexTBExtractor(BaseExtractor):
             except _PlayerRefused as exc:
                 self.unusable[episode] = f"{label} {exc}"
                 failures.append(self.unusable[episode])
+            except _NeedsVerification:
+                # A working mirror is enough. Only ask when there is none.
+                if not candidates:
+                    raise
+                break
             except SourceUnavailable as exc:
                 if not exc.retryable:
                     raise

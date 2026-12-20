@@ -53,6 +53,9 @@ MASTER = """#EXTM3U
 """
 
 
+CHALLENGE = SimpleNamespace(status=403, headers={"cf-mitigated": "challenge"})
+
+
 class SexTBTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch("plugins.sextb._sample_rate", return_value=100_000))
@@ -500,6 +503,118 @@ class SexTBTests(unittest.IsolatedAsyncioTestCase):
             playable = True
             result = await plugin._from_player(None, "test", sources, 30)
         self.assertEqual([item["source"] for item in result], ["FL"])
+
+    async def test_browser_check_is_asked_once_and_remembered_or_reported(self):
+        page = MagicMock()
+        for name in ("add_init_script", "bring_to_front", "close"):
+            setattr(page, name, AsyncMock())
+        page.is_closed.return_value = False
+        page.goto = AsyncMock(side_effect=[CHALLENGE, None, CHALLENGE])
+        passed = {"name": "cf_clearance", "value": "passed", "domain": ".sextb.net", "path": "/"}
+        page.context.cookies = AsyncMock(return_value=[passed, {"name": "session", "value": "ignored"}])
+        page.context.add_cookies = AsyncMock()
+        button = page.locator.return_value.first
+        button.wait_for = AsyncMock()
+        button.count = AsyncMock(return_value=1)
+        button.get_attribute = AsyncMock(return_value="episode active")
+        item = {"url": "https://example.org/f4.m3u8", "height": 720}
+
+        async def candidates(*args):
+            yield item
+
+        with (
+            patch("plugins.sextb.async_playwright") as playwright,
+            patch("plugins.sextb._movie_candidates", candidates),
+            patch("plugins.sextb._clearance", []),
+        ):
+            browser = MagicMock()
+            playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=browser)
+            browser.new_page = AsyncMock(return_value=page)
+            browser.close = AsyncMock()
+
+            async def find():
+                return await SexTBExtractor("https://sextb.net/test")._from_player(None, "test", {"1": "F4"}, 30)
+
+            self.assertEqual(await find(), [{**item, "source": "F4"}])
+            self.assertEqual(button.wait_for.await_args_list[0].kwargs["timeout"], 90_000)
+            page.context.add_cookies.assert_not_awaited()
+            # The next movie starts with the cookie and is not asked again.
+            self.assertEqual(await find(), [{**item, "source": "F4"}])
+            page.context.add_cookies.assert_awaited_once_with([passed])
+            page.bring_to_front.assert_awaited_once()
+
+            # Nobody answered: say so instead of reopening the same check.
+            browser.new_page.reset_mock()
+            button.wait_for.side_effect = PlaywrightTimeout("still checking")
+            with self.assertRaisesRegex(SourceUnavailable, "Verify you are human") as error:
+                await find()
+            self.assertFalse(error.exception.retryable)
+            browser.new_page.assert_awaited_once()
+
+    async def test_browser_check_is_skipped_when_a_mirror_already_works(self):
+        page = MagicMock()
+        page.goto = AsyncMock(side_effect=[None, CHALLENGE])
+        page.bring_to_front = AsyncMock()
+        page.query_selector = AsyncMock(return_value=None)
+        page.locator.return_value.count = AsyncMock(return_value=2)
+        button = page.locator.return_value.first
+        button.wait_for = AsyncMock(side_effect=[None, PlaywrightTimeout("still F4")])
+        button.count = AsyncMock(return_value=1)
+        button.get_attribute = AsyncMock(side_effect=["episode active", "episode"])
+        button.click = AsyncMock()
+        item = {"url": "https://example.org/f4.m3u8", "height": 720}
+
+        async def candidates(*args):
+            yield item
+
+        with patch("plugins.sextb._movie_candidates", candidates):
+            result = await SexTBExtractor("https://sextb.net/test")._select_source(
+                page, None, "test", {"1": "F4", "2": "SW", "3": "FL"}, 30
+            )
+        self.assertEqual(result, [{**item, "source": "F4"}])
+        self.assertEqual(page.goto.await_count, 2)
+        page.bring_to_front.assert_not_awaited()
+
+    async def test_time_spent_on_browser_check_does_not_use_the_mirror_deadline(self):
+        page = MagicMock()
+        page.goto = AsyncMock(side_effect=[None, CHALLENGE])
+        page.bring_to_front = AsyncMock()
+        page.context.cookies = AsyncMock(return_value=[])
+        page.query_selector = AsyncMock(return_value=None)
+        page.locator.return_value.count = AsyncMock(return_value=2)
+        button = page.locator.return_value.first
+        button.count = AsyncMock(return_value=1)
+        button.get_attribute = AsyncMock(side_effect=["episode active", "episode", "episode"])
+        button.click = AsyncMock()
+        # Initial page, failed switch, the user's check, reloaded page, switch.
+        steps = iter([None, PlaywrightTimeout("still SW"), "check", None, None])
+
+        async def wait_for(**kwargs):
+            step = next(steps)
+            if step == "check":
+                await asyncio.sleep(0.7)
+            elif step:
+                raise step
+
+        button.wait_for = wait_for
+        item = {"url": "https://example.org/fl.m3u8", "height": 720}
+        attempts = []
+
+        async def candidates(*args):
+            attempts.append(args)
+            if len(attempts) == 1:
+                raise TimeoutError()
+            yield item
+
+        with (
+            patch("plugins.sextb._movie_candidates", candidates),
+            patch("plugins.sextb._clearance", []),
+        ):
+            result = await SexTBExtractor("https://sextb.net/test")._select_source(
+                page, None, "test", {"1": "SW", "2": "FL"}, 0.5
+            )
+        self.assertEqual(result, [{**item, "source": "FL"}])
+        page.bring_to_front.assert_awaited_once()
 
     async def test_player_that_rejects_automation_stops_waiting(self):
         frame = MagicMock()
